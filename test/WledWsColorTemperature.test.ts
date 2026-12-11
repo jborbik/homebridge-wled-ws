@@ -72,7 +72,9 @@ describe('WledWsPlatformAccessory color temperature', () => {
 
     await instance.setColorTemperature(mired);
 
-    expect(clients[0].updateSegment).toHaveBeenCalledWith(0, { colors: [[0, 0, 0, 255]], cct });
+    expect(clients[0].updateState).toHaveBeenCalledWith({
+      segments: [{ id: 0, colors: [[0, 0, 0, 255]], cct }],
+    });
     await expect(instance.getColorTemperature()).resolves.toBe(mired);
 
     // The controller echo represents the same temperature and must not cause another update.

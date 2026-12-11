@@ -117,9 +117,15 @@ export class WledWsHomebridgePlatform implements DynamicPlatformPlugin {
             existingAccessory.displayName,
           );
 
+          if (this.api.hap.Categories?.LIGHTBULB !== undefined) {
+            existingAccessory.category = this.api.hap.Categories.LIGHTBULB;
+          }
+          if (existingAccessory.displayName !== controller.name) {
+            existingAccessory.displayName = controller.name;
+          }
+
           // always update the accessory.context
           existingAccessory.context.device = controller;
-          this.api.updatePlatformAccessories([existingAccessory]);
 
           // create the accessory handler for the restored accessory
           // this is imported from `platformAccessory.ts`
@@ -133,6 +139,8 @@ export class WledWsHomebridgePlatform implements DynamicPlatformPlugin {
             ),
           );
 
+          this.api.updatePlatformAccessories([existingAccessory]);
+
           // it is possible to remove platform accessories at any time using `api.unregisterPlatformAccessories`, eg.:
           // remove platform accessories when no longer present
           // this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [existingAccessory]);
@@ -145,6 +153,7 @@ export class WledWsHomebridgePlatform implements DynamicPlatformPlugin {
           const accessory = new this.api.platformAccessory(
             controller.name,
             uuid,
+            this.api.hap.Categories?.LIGHTBULB,
           );
 
           // store a copy of the device object in the `accessory.context`

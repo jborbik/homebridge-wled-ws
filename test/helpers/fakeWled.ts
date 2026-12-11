@@ -19,28 +19,49 @@ export class FakeWebsocket {
 // every WLEDClient created by the accessory, in creation order
 export const clients: FakeClient[] = [];
 
+export interface FakeSegment {
+  id?: number;
+  start?: number;
+  stop?: number;
+  length?: number;
+  colors: number[][];
+  cct?: number;
+  effectId?: number;
+  brightness?: number;
+}
+
 export class FakeClient {
   handlers: Record<string, Handler[]> = {};
   WSAPI = { websocket: new FakeWebsocket() };
   init = jest.fn().mockResolvedValue(true);
   disconnect = jest.fn();
-  setPreset = jest.fn();
-  turnOn = jest.fn();
-  turnOff = jest.fn();
-  setBrightness = jest.fn();
-  setColor = jest.fn();
-  setCCT = jest.fn();
-  updateSegment = jest.fn();
-  allowLiveData = jest.fn();
-  ignoreLiveData = jest.fn();
-  state = {
-    on: true,
-    liveDataOverride: 1,
-    brightness: 128,
-    segments: [{ colors: [[255, 0, 0]], cct: 127 }],
-    presetId: -1,
-    playlistId: -1,
-  };
+  setPreset = jest.fn().mockResolvedValue(undefined);
+  setEffect = jest.fn().mockResolvedValue(undefined);
+  turnOn = jest.fn().mockResolvedValue(undefined);
+  turnOff = jest.fn().mockResolvedValue(undefined);
+  setBrightness = jest.fn().mockResolvedValue(undefined);
+  setColor = jest.fn().mockResolvedValue(undefined);
+  setCCT = jest.fn().mockResolvedValue(undefined);
+  updateSegment = jest.fn().mockResolvedValue(undefined);
+  updateState = jest.fn().mockResolvedValue(undefined);
+  allowLiveData = jest.fn().mockResolvedValue(undefined);
+  ignoreLiveData = jest.fn().mockResolvedValue(undefined);
+  state: {
+    on: boolean;
+    liveDataOverride: number;
+    brightness: number;
+    mainSegmentId?: number;
+    segments: FakeSegment[];
+    presetId: number | string;
+    playlistId: number | string;
+  } = {
+      on: true,
+      liveDataOverride: 1,
+      brightness: 128,
+      segments: [{ id: 0, colors: [[255, 0, 0]], cct: 127, effectId: 0 }],
+      presetId: -1,
+      playlistId: -1,
+    };
   info = {
     brand: 'WLED',
     product: 'FOSS',
@@ -48,10 +69,23 @@ export class FakeClient {
     mac: 'aabbccddeeff',
     leds: { lightCapabilities: 1 },
   };
-  presets = {
+  presets: Record<string, Record<string, unknown>> = {
     '1': { name: 'Preset1', segments: [] },
     '2': { name: 'Preset2', segments: [] },
   };
+  effects: string[] = [
+    'Solid',
+    'Blink',
+    'Breathe',
+    'Wipe',
+    'Wipe Random',
+    'Random Colors',
+    'Sweep',
+    'Dynamic',
+    'Colorloop',
+    'Rainbow',
+    'Candle',
+  ];
   constructor() {
     clients.push(this);
   }
@@ -70,7 +104,7 @@ export const mockLogger = { info: jest.fn(), error: jest.fn(), debug: jest.fn() 
 export class HapStatusError extends Error {}
 
 export const mockPlatform = {
-  Service: { Lightbulb: {}, Switch: {}, AccessoryInformation: {} },
+  Service: { Lightbulb: {}, Switch: {}, AccessoryInformation: {}, ServiceLabel: {} },
   Characteristic: {
     Name: 'Name',
     On: 'On',
@@ -83,10 +117,14 @@ export const mockPlatform = {
     FirmwareRevision: 'FirmwareRevision',
     SerialNumber: 'SerialNumber',
     ConfiguredName: 'ConfiguredName',
+    ServiceLabelNamespace: { DOTS: 0, ARABIC_NUMERALS: 1 },
+    ServiceLabelIndex: 'ServiceLabelIndex',
   },
   log: mockLogger,
   api: {
+    updatePlatformAccessories: jest.fn(),
     hap: {
+      Categories: { LIGHTBULB: 5 },
       HapStatusError,
       HAPStatus: { SERVICE_COMMUNICATION_FAILURE: -70402 },
     },
@@ -114,14 +152,26 @@ export function createService(subtype?: string) {
 
 export function createAccessory() {
   const mainService = createService();
+  const infoService = createService();
+  const serviceLabelService = createService();
   const presetServices: Record<string, ReturnType<typeof createService>> = {};
   return {
     mainService,
+    infoService,
+    serviceLabelService,
     presetServices,
     get services() {
       return [mainService, ...Object.values(presetServices)];
     },
-    getService: jest.fn().mockReturnValue(mainService),
+    getService: jest.fn((type) => {
+      if (type === mockPlatform.Service.AccessoryInformation) {
+        return infoService;
+      }
+      if (type === mockPlatform.Service.ServiceLabel) {
+        return serviceLabelService;
+      }
+      return mainService;
+    }),
     addService: jest.fn((_type, _name, subtype: string) => {
       presetServices[subtype] = createService(subtype);
       return presetServices[subtype];
@@ -138,6 +188,9 @@ export function createAccessory() {
         address: '127.0.0.1',
         showRealTimeModeButton: false,
         presets: 'Preset1,Preset2',
+        effects: '',
+        turnOffWledWithPreset: false,
+        turnOffWledWithEffect: false,
         resetRealTimeModeAfterStream: false,
       },
     },

@@ -44,11 +44,11 @@ describe('WledWsPlatformAccessory preset switches', () => {
 
     instance['connectionEstablished'] = false;
     await expect(handler(true)).rejects.toBeInstanceOf(HapStatusError);
-    expect(clients[0].setPreset).not.toHaveBeenCalled();
+    expect(clients[0].updateState).not.toHaveBeenCalled();
 
     instance['connectionEstablished'] = true;
     await handler(true);
-    expect(clients[0].setPreset).toHaveBeenCalledWith('1');
+    expect(clients[0].updateState).toHaveBeenCalledWith({ on: true, presetId: 1 });
   });
 
   it('returns the preset state from the get handler', async () => {
@@ -91,7 +91,7 @@ describe('WledWsPlatformAccessory cached preset switches', () => {
 
     expect(() => setHandler(true)).toThrow(HapStatusError);
     expect(getHandler()).toBe(false);
-    expect(clients[0].setPreset).not.toHaveBeenCalled();
+    expect(clients[0].updateState).not.toHaveBeenCalled();
   });
 
   it('replaces the offline handlers once the presets are received', async () => {
@@ -103,7 +103,7 @@ describe('WledWsPlatformAccessory cached preset switches', () => {
     const calls = characteristic.onSet.mock.calls;
     const setHandler = calls[calls.length - 1][0];
     await setHandler(true);
-    expect(clients[0].setPreset).toHaveBeenCalledWith('1');
+    expect(clients[0].updateState).toHaveBeenCalledWith({ on: true, presetId: 1 });
   });
 });
 

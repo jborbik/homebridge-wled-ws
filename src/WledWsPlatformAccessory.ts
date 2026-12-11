@@ -8,6 +8,7 @@ import {
   WledController,
   LightCapability,
   WledControllerPreset,
+  WledControllerEffect,
 } from './WledController';
 import { WLEDClient } from 'wled-client';
 import { Logger } from 'homebridge';
@@ -22,6 +23,7 @@ interface PresetElementDescription {
   id: string;
   name: string;
   isPlaylist: boolean;
+  explicitOff: boolean;
 }
 
 /**
@@ -33,9 +35,11 @@ export class WledWsPlatformAccessory {
   private service: Service;
   private realTimeService?: Service;
   private presetList: WledControllerPreset[] = [];
+  private effectList: WledControllerEffect[] = [];
   private stateReceived = false;
   private stateRevision = 0;
-  private presetWriteTimers = new Map<Service, Timeout>();
+  private switchWriteTimers = new Map<Service, Timeout>();
+  private pendingColorUpdate: Promise<void> | null = null;
   private wledClient;
   private connectionClosed = false;
   private connectionEstablished = false;
@@ -47,6 +51,7 @@ export class WledWsPlatformAccessory {
   private pongTimeoutMillis = 10000;
   private heartbeatSupported = true;
   private init = false;
+  private colorInitialized = false;
   private colorTemperatureInitialized = false;
 
   /**
@@ -71,19 +76,25 @@ export class WledWsPlatformAccessory {
   ) {
     this.log = log;
 
+    const controller = <WledController>this.accessory.context.device;
+
     // get the LightBulb service if it exists, otherwise create a new LightBulb service
     // you can create multiple services for each accessory
     this.service =
       this.accessory.getService(this.platform.Service.Lightbulb) ||
-      this.accessory.addService(this.platform.Service.Lightbulb);
+      this.accessory.addService(
+        this.platform.Service.Lightbulb,
+        controller.name,
+      );
 
     // set the service name, this is what is displayed as the default name on the Home app
     // in this example we are using the name we stored in the `accessory.context` in the `discoverDevices` method.
     // in case more services are added, this one will be our primary service
     this.service.setCharacteristic(
       this.platform.Characteristic.Name,
-      accessory.context.device.name,
+      controller.name,
     );
+    this.ensureConfiguredName(this.service, controller.name);
     this.service.setPrimaryService(true);
 
     // each service must implement at-minimum the "required characteristics" for the given service type
@@ -105,12 +116,11 @@ export class WledWsPlatformAccessory {
       .setCharacteristic(this.platform.Characteristic.Model, PLUGIN_NAME)
       .setCharacteristic(
         this.platform.Characteristic.FirmwareRevision,
-        'not set',
+        '0.0.0',
       )
       .setCharacteristic(this.platform.Characteristic.SerialNumber, 'not set');
 
     // check if real time mode button should be shown
-    const controller = <WledController>this.accessory.context.device;
     if (controller.showRealTimeModeButton) {
       // get switch service if it exists, otherwise create a new switch service
       this.realTimeService =
@@ -120,7 +130,7 @@ export class WledWsPlatformAccessory {
         ) ||
         this.accessory.addService(
           this.platform.Service.Switch,
-          'Live Mode',
+          'Ambilight',
           'WLED-LIVE',
         );
 
@@ -129,6 +139,7 @@ export class WledWsPlatformAccessory {
         this.platform.Characteristic.Name,
         'Ambilight',
       );
+      this.ensureConfiguredName(this.realTimeService, 'Ambilight');
 
       // register handlers for the On/Off Characteristic
       this.realTimeService
@@ -154,24 +165,216 @@ export class WledWsPlatformAccessory {
       }
     }
 
-    // Removing all configured presets requires no reply from an online controller.
+    // Removing all configured presets or effects requires no reply from an online controller.
     if (this.configuredPresetNames().length === 0) {
       this.removeUnusedPresetServices(new Set());
     }
+    if (this.configuredEffectNames().length === 0) {
+      this.removeUnusedEffectServices(new Set());
+    }
 
-    // preset switches restored from the cache get their handlers once the presets are received.
-    // Until then reject changes, otherwise HomeKit would accept them without anything happening
-    for (const presetSwitchService of this.accessory.services) {
-      if (presetSwitchService.subtype?.startsWith('WLED-PRESET-')) {
-        presetSwitchService
+    // Cached preset/effect switches get their handlers once the controller sends its lists.
+    // Until then reject changes, otherwise HomeKit would accept them without anything happening.
+    for (const switchService of this.accessory.services) {
+      if (switchService.subtype?.startsWith('WLED-PRESET-')) {
+        switchService
           .getCharacteristic(this.platform.Characteristic.On)
           .onGet(() => false)
           .onSet(() => this.rejectPresetNotLoaded());
+      } else if (switchService.subtype?.startsWith('WLED-EFFECT-')) {
+        switchService
+          .getCharacteristic(this.platform.Characteristic.On)
+          .onGet(() => false)
+          .onSet(() => this.rejectEffectNotLoaded());
       }
     }
 
+    this.updateServiceLabels();
+
     // Connect the controller with Reconnect-Flag set to false
     this.connect(false);
+  }
+
+  /**
+   * Returns all active segment IDs so color, temperature, and effect updates apply jointly
+   * across all segments without touching per-segment brightness.
+   */
+  private getTargetSegmentIds(): number[] {
+    const segments = this.wledClient?.state?.segments;
+    if (!Array.isArray(segments) || segments.length === 0) {
+      return [0];
+    }
+
+    const ids: number[] = [];
+    const seen = new Set<number>();
+    for (let idx = 0; idx < segments.length; idx++) {
+      const seg = segments[idx];
+      if (!seg) {
+        continue;
+      }
+      if (
+        typeof seg.stop === 'number' &&
+        (seg.stop === 0 || (typeof seg.start === 'number' && seg.stop <= seg.start))
+      ) {
+        continue;
+      }
+      if (typeof seg.length === 'number' && seg.length <= 0) {
+        continue;
+      }
+      const id = typeof seg.id === 'number' ? seg.id : idx;
+      if (!seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    }
+    return ids.length > 0 ? ids : [0];
+  }
+
+  /**
+   * Returns the controller's main segment (falling back to segment 0).
+   */
+  private getMainSegment() {
+    const state = this.wledClient?.state;
+    const segments = state?.segments;
+    if (!Array.isArray(segments) || segments.length === 0) {
+      return undefined;
+    }
+
+    if (typeof state.mainSegmentId === 'number') {
+      const mainById = segments.find((seg) => seg && seg.id === state.mainSegmentId);
+      if (mainById) {
+        return mainById;
+      }
+      const mainByIndex = segments[state.mainSegmentId];
+      if (mainByIndex && mainByIndex.id === undefined) {
+        return mainByIndex;
+      }
+    }
+
+    return segments.find((seg) => seg && seg.id === 0) ?? segments[0];
+  }
+
+  /**
+   * Ensures a service has a ConfiguredName characteristic without overwriting a non-empty user name.
+   */
+  private ensureConfiguredName(service: Service, name: string): boolean {
+    const configuredName = this.platform.Characteristic.ConfiguredName;
+    if (!configuredName) {
+      return false;
+    }
+    const hasCharacteristic = typeof service.testCharacteristic === 'function'
+      ? service.testCharacteristic(configuredName)
+      : false;
+    if (hasCharacteristic) {
+      const existing = service.getCharacteristic(configuredName).value;
+      if (typeof existing === 'string' && existing.length > 0) {
+        return false;
+      }
+    }
+    if (typeof service.addOptionalCharacteristic === 'function') {
+      service.addOptionalCharacteristic(configuredName);
+    }
+    service.setCharacteristic(configuredName, name);
+    return true;
+  }
+
+  /**
+   * Ensures a service has the expected ServiceLabelIndex.
+   */
+  private ensureServiceLabelIndex(service: Service, index: number): boolean {
+    const indexCharacteristic = this.platform.Characteristic.ServiceLabelIndex;
+    if (!indexCharacteristic) {
+      return false;
+    }
+    const hasCharacteristic = typeof service.testCharacteristic === 'function'
+      ? service.testCharacteristic(indexCharacteristic)
+      : false;
+    if (hasCharacteristic) {
+      const existing = service.getCharacteristic(indexCharacteristic).value;
+      if (existing === index) {
+        return false;
+      }
+    }
+    if (typeof service.addOptionalCharacteristic === 'function') {
+      service.addOptionalCharacteristic(indexCharacteristic);
+    }
+    service.setCharacteristic(indexCharacteristic, index);
+    return true;
+  }
+
+  /**
+   * Ensures ServiceLabel and unique ServiceLabelIndex values on Lightbulb and all switches.
+   */
+  private updateServiceLabels(): boolean {
+    const ServiceLabel = this.platform.Service.ServiceLabel;
+    const ServiceLabelNamespace = this.platform.Characteristic.ServiceLabelNamespace;
+    const ServiceLabelIndex = this.platform.Characteristic.ServiceLabelIndex;
+    if (!ServiceLabel || !ServiceLabelNamespace || !ServiceLabelIndex) {
+      return false;
+    }
+
+    let changed = false;
+    let labelService = this.accessory.getService(ServiceLabel);
+    if (!labelService) {
+      labelService = this.accessory.addService(ServiceLabel);
+      changed = true;
+    }
+
+    const namespaceValue = ServiceLabelNamespace.ARABIC_NUMERALS ?? 1;
+    const hasNamespace = typeof labelService.testCharacteristic === 'function'
+      ? labelService.testCharacteristic(ServiceLabelNamespace)
+      : false;
+    if (
+      !hasNamespace ||
+      labelService.getCharacteristic(ServiceLabelNamespace).value !== namespaceValue
+    ) {
+      labelService.setCharacteristic(ServiceLabelNamespace, namespaceValue);
+      changed = true;
+    }
+
+    const orderedServices: Service[] = [];
+    const seen = new Set<Service>();
+    const addUnique = (svc?: Service) => {
+      if (svc && !seen.has(svc)) {
+        seen.add(svc);
+        orderedServices.push(svc);
+      }
+    };
+
+    addUnique(this.service);
+    addUnique(this.realTimeService);
+    for (const effect of this.effectList) {
+      addUnique(effect.hapService);
+    }
+    for (const preset of this.presetList) {
+      addUnique(preset.hapService);
+    }
+    for (const svc of this.accessory.services) {
+      if (
+        svc.subtype === 'WLED-LIVE' ||
+        svc.subtype?.startsWith('WLED-EFFECT-') ||
+        svc.subtype?.startsWith('WLED-PRESET-')
+      ) {
+        addUnique(svc);
+      }
+    }
+
+    for (let i = 0; i < orderedServices.length && i < 255; i++) {
+      if (this.ensureServiceLabelIndex(orderedServices[i], i + 1)) {
+        changed = true;
+      }
+    }
+
+    return changed;
+  }
+
+  /**
+   * Persists accessory metadata and service changes to Homebridge's accessory cache.
+   */
+  private persistAccessoryUpdate() {
+    if (typeof this.platform.api?.updatePlatformAccessories === 'function') {
+      this.platform.api.updatePlatformAccessories([this.accessory]);
+    }
   }
 
   /**
@@ -339,21 +542,8 @@ export class WledWsPlatformAccessory {
     }
 
     this.ledState.Hue = value as number;
-
-    const { r, g, b } = hsvToRgb(
-      (value as number) / 360,
-      this.ledState.Saturation / 100,
-      1.0,
-    );
-
-    if (this.loggingEnabled){
-      this.platform.log.info(
-        `Set controller %s hue to: %s (RGB: ${r},${g},${b})`,
-        controller.name,
-        value,
-      );
-    }
-    await this.sendCommand('set color', () => this.wledClient.setColor([r, g, b]));
+    this.colorInitialized = true;
+    await this.scheduleColorUpdate();
   }
 
   /**
@@ -381,20 +571,50 @@ export class WledWsPlatformAccessory {
     }
 
     this.ledState.Saturation = value as number;
-    const { r, g, b } = hsvToRgb(
-      this.ledState.Hue / 360,
-      (value as number) / 100,
-      1.0,
-    );
+    this.colorInitialized = true;
+    await this.scheduleColorUpdate();
+  }
 
-    if (this.loggingEnabled){
-      this.platform.log.info(
-        `Set controller %s saturation to: %s (RGB: ${r},${g},${b})`,
-        controller.name,
-        value,
-      );
+  /**
+   * Coalesces simultaneous Hue and Saturation writes from HomeKit into a single WebSocket update
+   * across all active segments so intermediate RGB states are not sent.
+   */
+  private scheduleColorUpdate(): Promise<void> {
+    const controller = <WledController>this.accessory.context.device;
+    if (!this.pendingColorUpdate) {
+      const client = this.wledClient;
+      this.pendingColorUpdate = Promise.resolve().then(async () => {
+        this.pendingColorUpdate = null;
+        if (!this.connectionEstablished || client !== this.wledClient) {
+          this.platform.log.error('No connection to controller %s', controller.name);
+          throw new this.platform.api.hap.HapStatusError(
+            this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+          );
+        }
+
+        const { r, g, b } = hsvToRgb(
+          this.ledState.Hue / 360,
+          this.ledState.Saturation / 100,
+          1.0,
+        );
+        const segmentIds = this.getTargetSegmentIds();
+
+        if (this.loggingEnabled) {
+          this.platform.log.info(
+            `Set controller %s color to Hue=%s Saturation=%s (RGB: ${r},${g},${b})`,
+            controller.name,
+            this.ledState.Hue,
+            this.ledState.Saturation,
+          );
+        }
+
+        await this.sendCommand('set color', () =>
+          client.setColor([r, g, b], { segmentId: segmentIds }),
+        );
+      });
     }
-    await this.sendCommand('set color', () => this.wledClient.setColor([r, g, b]));
+
+    return this.pendingColorUpdate;
   }
 
   /**
@@ -415,22 +635,32 @@ export class WledWsPlatformAccessory {
    * Handle "SET" requests from HomeKit
    * These are sent when the user changes the state of an accessory, for example, changing the Color Temperature
    */
-  async setColorTemperature(mired) {
+  async setColorTemperature(mired: CharacteristicValue) {
     // only proceed if controller is connected
-    const controller = this.accessory.context.device;
+    const controller = <WledController>this.accessory.context.device;
     if (!this.connectionEstablished) {
       this.platform.log.error('No connection to controller %s', controller.name);
-      throw new this.platform.api.hap.HapStatusError(-70402 /* this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE */);
+      throw new this.platform.api.hap.HapStatusError(
+        this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+      );
     }
-        
-    const cct = miredToCct(mired);
-    this.ledState.ColorTemperature = mired;
 
-    if (this.loggingEnabled){
+    const miredValue = mired as number;
+    const cct = miredToCct(miredValue);
+    this.ledState.ColorTemperature = miredValue;
+    const segmentIds = this.getTargetSegmentIds();
+
+    if (this.loggingEnabled) {
       this.platform.log.info(`Set controller %s temperature to: %s `, controller.name, cct);
     }
     await this.sendCommand('set color temperature', () =>
-      this.wledClient.updateSegment(0, { colors: [[0, 0, 0, 255]], cct }),
+      this.wledClient.updateState({
+        segments: segmentIds.map((id) => ({
+          id,
+          colors: [[0, 0, 0, 255]],
+          cct,
+        })),
+      }),
     );
   }
     
@@ -461,7 +691,7 @@ export class WledWsPlatformAccessory {
       this.rejectPresetNotLoaded();
     }
 
-    if (this.loggingEnabled){
+    if (this.loggingEnabled) {
       this.platform.log.info(
         'Set On state for %s %s (%s) of controller %s to: %s',
         preset.isPlaylist ? 'playlist' : 'preset',
@@ -475,11 +705,24 @@ export class WledWsPlatformAccessory {
     // Await transport errors so Homebridge can reject the write without an unhandled rejection.
     const client = this.wledClient;
     const stateRevision = this.stateRevision;
+    const parsedPresetId = Number(preset.id);
+    const resolvedPresetId = Number.isNaN(parsedPresetId) ? preset.id : parsedPresetId;
     try {
       if (value) {
-        await client.setPreset(preset.id);
+        if (preset.explicitOff) {
+          await client.updateState({ presetId: resolvedPresetId });
+        } else {
+          await client.updateState({ on: true, presetId: resolvedPresetId });
+        }
       } else if (!preset.isPlaylist) {
-        await client.turnOff();
+        if (controller.turnOffWledWithPreset) {
+          await client.turnOff();
+        } else {
+          const segmentIds = this.getTargetSegmentIds();
+          await client.updateState({
+            segments: segmentIds.map((id) => ({ id, effectId: 0 })),
+          });
+        }
       }
     } catch (error) {
       this.platform.log.error('Error setting preset %s of controller %s: %s', preset.name, controller.name, error);
@@ -501,23 +744,133 @@ export class WledWsPlatformAccessory {
     }
 
     const service = preset.hapService;
-    const previousTimer = this.presetWriteTimers.get(service);
+    this.scheduleSwitchReconcile(service, client, () => {
+      const currentPreset = this.presetList.find((item) => item.hapService === service);
+      return currentPreset ? currentPreset.on : undefined;
+    });
+  }
+
+  /**
+   * Sets an effect switch state from HomeKit across all active segments without modifying color
+   * or per-segment brightness.
+   */
+  async setEffect(effect: WledControllerEffect, value: CharacteristicValue) {
+    const controller = <WledController>this.accessory.context.device;
+    if (!this.connectionEstablished) {
+      this.platform.log.error('No connection to controller %s', controller.name);
+      throw new this.platform.api.hap.HapStatusError(
+        this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+      );
+    }
+
+    if (!this.effectList.includes(effect)) {
+      this.rejectEffectNotLoaded();
+    }
+
+    const turnOn = Boolean(value);
+    if (this.loggingEnabled) {
+      this.platform.log.info(
+        'Set On state for effect %s (%s) of controller %s to: %s',
+        effect.id,
+        effect.name,
+        effect.controller.name,
+        turnOn ? 'On' : 'Off',
+      );
+    }
+
+    const client = this.wledClient;
+    const stateRevision = this.stateRevision;
+    const segmentIds = this.getTargetSegmentIds();
+
+    try {
+      if (turnOn) {
+        await client.updateState({
+          on: true,
+          segments: segmentIds.map((id) => ({ id, effectId: effect.id })),
+        });
+      } else if (controller.turnOffWledWithEffect) {
+        await client.turnOff();
+      } else {
+        await client.updateState({
+          segments: segmentIds.map((id) => ({ id, effectId: 0 })),
+        });
+      }
+    } catch (error) {
+      this.platform.log.error('Error setting effect %s of controller %s: %s', effect.name, controller.name, error);
+      throw new this.platform.api.hap.HapStatusError(
+        this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+      );
+    }
+
+    // A refresh or reconnect may have replaced the callback's effect while the write was pending.
+    if (client !== this.wledClient || !this.effectList.includes(effect)) {
+      this.rejectEffectNotLoaded();
+    }
+
+    if (this.stateRevision === stateRevision) {
+      if (!turnOn && !controller.turnOffWledWithEffect && effect.id === 0) {
+        effect.on = Boolean(this.wledClient.state?.on);
+      } else {
+        effect.on = turnOn;
+      }
+    }
+
+    const service = effect.hapService;
+    this.scheduleSwitchReconcile(service, client, () => {
+      const currentEffect = this.effectList.find((item) => item.hapService === service);
+      return currentEffect ? currentEffect.on : undefined;
+    });
+  }
+
+  /**
+   * Returns the effect state to Homekit
+   */
+  async getEffect(effect: WledControllerEffect): Promise<CharacteristicValue> {
+    this.platform.log.debug(
+      'Get On state for effect %s (%s) of controller %s: %s',
+      effect.id,
+      effect.name,
+      effect.controller.name,
+      effect.on ? 'On' : 'Off',
+    );
+    return this.effectList.includes(effect) && effect.on;
+  }
+
+  /**
+   * Rejects a change of a cached effect switch whose effects have not been received yet
+   */
+  rejectEffectNotLoaded(): never {
+    const controller = <WledController>this.accessory.context.device;
+    this.platform.log.error(
+      'Effects of controller %s not loaded yet',
+      controller.name,
+    );
+    throw new this.platform.api.hap.HapStatusError(
+      this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE,
+    );
+  }
+
+  private scheduleSwitchReconcile(
+    service: Service,
+    client: unknown,
+    resolveCurrentOn: () => boolean | undefined,
+  ) {
+    const previousTimer = this.switchWriteTimers.get(service);
     if (previousTimer !== undefined) {
       clearTimeout(previousTimer);
     }
     // HAP writes the requested value after onSet resolves. Reconcile it afterwards with a
-    // response received during the write, or reset the momentary playlist switch.
+    // response received during the write, or reset momentary switches.
     const timer = setTimeout(() => {
-      this.presetWriteTimers.delete(service);
+      this.switchWriteTimers.delete(service);
       if (!this.connectionClosed && client === this.wledClient) {
-        // List refreshes replace preset objects but preserve the HomeKit service.
-        const currentPreset = this.presetList.find((item) => item.hapService === service);
-        if (currentPreset) {
-          service.updateCharacteristic(this.platform.Characteristic.On, currentPreset.on);
+        const currentOn = resolveCurrentOn();
+        if (currentOn !== undefined) {
+          service.updateCharacteristic(this.platform.Characteristic.On, currentOn);
         }
       }
     }, 0);
-    this.presetWriteTimers.set(service, timer);
+    this.switchWriteTimers.set(service, timer);
   }
 
   /**
@@ -578,7 +931,8 @@ export class WledWsPlatformAccessory {
     this.connectionClosed = false;
     this.connectionEstablished = false;
     this.stateReceived = false;
-    this.clearPendingPresetWrites();
+    this.pendingColorUpdate = null;
+    this.clearPendingSwitchWrites();
 
     const controller = <WledController>this.accessory.context.device;
     this.platform.log.info(
@@ -691,7 +1045,8 @@ export class WledWsPlatformAccessory {
    * Disconnects the controller. This happens on shutdown of the plugin only
    */
   disconnect() {
-    this.clearPendingPresetWrites();
+    this.clearPendingSwitchWrites();
+    this.pendingColorUpdate = null;
     if (!this.connectionClosed) {
       const controller = <WledController>this.accessory.context.device;
       this.platform.log.info('Disconnecting controller %s', controller.name);
@@ -805,65 +1160,94 @@ export class WledWsPlatformAccessory {
 
     // update current color settings (if changed outside Homekit)
     if (
-      this.ledState.LightCapability === LightCapability.RGB ||
-      this.ledState.LightCapability === LightCapability.RGBW ||
-      this.ledState.LightCapability === LightCapability.RGBWCCT
+      !this.pendingColorUpdate &&
+      (this.ledState.LightCapability === LightCapability.RGB ||
+        this.ledState.LightCapability === LightCapability.RGBW ||
+        this.ledState.LightCapability === LightCapability.RGBWCCT)
     ) {
-      const val = this.wledClient.state.segments[0].colors[0];
-      const { h, s, v } = rgbToHsv(val[0], val[1], val[2]);
-      if (
-        this.ledState.Hue !== h * 360 ||
-        this.ledState.Saturation !== s * 100 ||
-        this.ledState.Value !== v * 100
-      ) {
-        this.platform.log.debug(
-          'Controller %s updated current color to: RGB %s:%s:%s -> HSV %s:%s:%s',
-          controller.name,
-          val[0],
-          val[1],
-          val[2],
-          h,
-          s,
+      const mainSeg = this.getMainSegment();
+      const val = mainSeg?.colors?.[0];
+      if (val && val.length >= 3) {
+        const { h, s, v } = rgbToHsv(val[0], val[1], val[2]);
+        const currentRgb = hsvToRgb(
+          this.ledState.Hue / 360,
+          this.ledState.Saturation / 100,
           v,
         );
+        const matchesCurrentRgb =
+          this.colorInitialized &&
+          currentRgb.r === val[0] &&
+          currentRgb.g === val[1] &&
+          currentRgb.b === val[2];
 
-        // store new values and update Homekit
-        this.ledState.Hue = h * 360;
-        this.ledState.Saturation = s * 100;
-        this.ledState.Value = v * 100;
-        this.service.updateCharacteristic(
-          this.platform.Characteristic.Hue,
-          this.ledState.Hue,
-        );
-        this.service.updateCharacteristic(
-          this.platform.Characteristic.Saturation,
-          this.ledState.Saturation,
-        );
+        const roundedHue = Math.round(h * 360) % 360;
+        const roundedSat = Math.round(s * 100);
+        const roundedVal = Math.round(v * 100);
+
+        if (
+          !this.colorInitialized ||
+          (!matchesCurrentRgb &&
+            (this.ledState.Hue !== roundedHue ||
+              this.ledState.Saturation !== roundedSat))
+        ) {
+          this.platform.log.debug(
+            'Controller %s updated current color to: RGB %s:%s:%s -> HSV %s:%s:%s',
+            controller.name,
+            val[0],
+            val[1],
+            val[2],
+            roundedHue,
+            roundedSat,
+            roundedVal,
+          );
+
+          // store new values and update Homekit
+          this.ledState.Hue = roundedHue;
+          this.ledState.Saturation = roundedSat;
+          this.ledState.Value = roundedVal;
+          this.service.updateCharacteristic(
+            this.platform.Characteristic.Hue,
+            this.ledState.Hue,
+          );
+          this.service.updateCharacteristic(
+            this.platform.Characteristic.Saturation,
+            this.ledState.Saturation,
+          );
+          this.colorInitialized = true;
+        } else if (this.ledState.Value !== roundedVal) {
+          this.ledState.Value = roundedVal;
+        }
       }
     }
     
     // update current color settings (if changed outside Homekit)
-    if (this.ledState.LightCapability === LightCapability.WCCT ||
-        this.ledState.LightCapability === LightCapability.RGBWCCT) {
-      const val = this.wledClient.state.segments[0].cct;
-      const mired = cctToMired(val);
+    if (
+      this.ledState.LightCapability === LightCapability.WCCT ||
+      this.ledState.LightCapability === LightCapability.RGBWCCT
+    ) {
+      const cctSeg = this.getMainSegment();
+      const val = cctSeg?.cct;
+      if (val !== undefined) {
+        const mired = cctToMired(val);
 
-      // The default value has not necessarily been synchronized to a restored HomeKit service.
-      if (!this.colorTemperatureInitialized || this.ledState.ColorTemperature !== mired) {
-        this.ledState.ColorTemperature = mired;
+        // The default value has not necessarily been synchronized to a restored HomeKit service.
+        if (!this.colorTemperatureInitialized || this.ledState.ColorTemperature !== mired) {
+          this.ledState.ColorTemperature = mired;
 
-        if (this.loggingEnabled){
-          this.platform.log.info('Controller %s updated current color temperature to: %s', controller.name, val);
+          if (this.loggingEnabled) {
+            this.platform.log.info('Controller %s updated current color temperature to: %s', controller.name, val);
+          }
+
+          this.service.updateCharacteristic(this.platform.Characteristic.ColorTemperature, this.ledState.ColorTemperature);
+          this.colorTemperatureInitialized = true;
         }
-
-        this.service.updateCharacteristic(this.platform.Characteristic.ColorTemperature, this.ledState.ColorTemperature);
-        this.colorTemperatureInitialized = true;
       }
     }
       
     this.stateReceived = true;
     this.stateRevision++;
     this.synchronizePresetSwitches();
+    this.synchronizeEffectSwitches();
   }
 
   /** Keep switch values derived from the current client's state, independent of event order. */
@@ -879,28 +1263,73 @@ export class WledWsPlatformAccessory {
     }
   }
 
+  /** Keep effect switch values synced from controller power state and main segment effectId. */
+  private synchronizeEffectSwitches(force = false) {
+    const state = this.wledClient.state;
+    const mainSegment = this.getMainSegment();
+    const activeEffectId = mainSegment?.effectId;
+    for (const effect of this.effectList) {
+      const on = this.stateReceived && Boolean(state?.on) && activeEffectId === effect.id;
+      if (force || effect.on !== on) {
+        effect.on = on;
+        effect.hapService.updateCharacteristic(this.platform.Characteristic.On, on);
+      }
+    }
+  }
+
   private configuredPresetNames(): string[] {
     const controller = <WledController>this.accessory.context.device;
-    return (controller.presets || '').split(',').map((name) => name.trim()).filter(Boolean);
+    return Array.from(
+      new Set(
+        (controller.presets || '').split(',').map((name) => name.trim()).filter(Boolean),
+      ),
+    );
   }
 
-  private clearPendingPresetWrites() {
-    for (const timer of this.presetWriteTimers.values()) {
+  private configuredEffectNames(): string[] {
+    const controller = <WledController>this.accessory.context.device;
+    return Array.from(
+      new Set(
+        (controller.effects || '').split(',').map((name) => name.trim()).filter(Boolean),
+      ),
+    );
+  }
+
+  private clearPendingSwitchWrites() {
+    for (const timer of this.switchWriteTimers.values()) {
       clearTimeout(timer);
     }
-    this.presetWriteTimers.clear();
+    this.switchWriteTimers.clear();
   }
 
-  private removeUnusedPresetServices(keptIds: Set<string>) {
+  private removeUnusedPresetServices(keptIds: Set<string>): boolean {
     const controller = <WledController>this.accessory.context.device;
+    let removed = false;
     for (const service of [...this.accessory.services]) {
       const prefix = 'WLED-PRESET-';
       if (service.subtype?.startsWith(prefix) && !keptIds.has(service.subtype.slice(prefix.length))) {
         this.platform.log.debug('Remove cached preset switch %s for controller %s', service.subtype, controller.name);
         this.service.removeLinkedService(service);
         this.accessory.removeService(service);
+        removed = true;
       }
     }
+    return removed;
+  }
+
+  private removeUnusedEffectServices(keptIds: Set<string>): boolean {
+    const controller = <WledController>this.accessory.context.device;
+    let removed = false;
+    for (const service of [...this.accessory.services]) {
+      const prefix = 'WLED-EFFECT-';
+      if (service.subtype?.startsWith(prefix) && !keptIds.has(service.subtype.slice(prefix.length))) {
+        this.platform.log.debug('Remove cached effect switch %s for controller %s', service.subtype, controller.name);
+        this.service.removeLinkedService(service);
+        this.accessory.removeService(service);
+        removed = true;
+      }
+    }
+    return removed;
   }
 
   /**
@@ -911,7 +1340,7 @@ export class WledWsPlatformAccessory {
   onPresetsReceived() {
     const controller = <WledController>this.accessory.context.device;
 
-    if (this.loggingEnabled){
+    if (this.loggingEnabled) {
       this.platform.log.debug(
         `Received presets for controller %s ${JSON.stringify(this.wledClient.presets)}`,
         controller.name,
@@ -920,46 +1349,58 @@ export class WledWsPlatformAccessory {
 
     // presets configured by the user that are available on the controller. Stays empty if no presets
     // are configured, so all cached preset switches are removed below
-    let existingPresets: PresetElementDescription[] = [];
+    const existingPresets: PresetElementDescription[] = [];
 
     const nextPresetList: WledControllerPreset[] = [];
     const configuredPresets = this.configuredPresetNames();
+    let servicesChanged = false;
 
     // Rebuild the list rather than retaining callbacks and values from an earlier response.
     if (configuredPresets.length > 0) {
       const presetElementList: PresetElementDescription[] = [];
-      for (const key of Object.keys(this.wledClient.presets)) {
-        if (
-          Object.prototype.hasOwnProperty.call(this.wledClient.presets, key)
-        ) {
+      const presets = this.wledClient.presets || {};
+      for (const key of Object.keys(presets)) {
+        if (Object.prototype.hasOwnProperty.call(presets, key)) {
+          const presetData = presets[key];
           if (
-            Object.prototype.hasOwnProperty.call(
-              this.wledClient.presets[key],
-              'name',
-            )
+            presetData &&
+            Object.prototype.hasOwnProperty.call(presetData, 'name')
           ) {
-            const isPlaylist = !Object.prototype.hasOwnProperty.call(
-              this.wledClient.presets[key],
-              'segments',
-            );
+            const isPlaylist =
+              Object.prototype.hasOwnProperty.call(presetData, 'playlist') &&
+              Boolean(presetData.playlist);
+            const explicitOff = presetData.on === false;
             presetElementList.push({
               id: key,
-              name: this.wledClient.presets[key].name,
-              isPlaylist: isPlaylist,
+              name: presetData.name,
+              isPlaylist,
+              explicitOff,
             });
             this.platform.log.debug(
               'Got %s %s from controller %s',
               isPlaylist ? 'playlist' : 'preset',
-              this.wledClient.presets[key].name,
+              presetData.name,
               controller.name,
             );
           }
         }
       }
 
-      const missingPresets = configuredPresets.filter(
-        (str) => !presetElementList.some((obj) => obj.name === str),
-      );
+      const missingPresets: string[] = [];
+      const keptPresetIds = new Set<string>();
+      for (const configuredName of configuredPresets) {
+        const matched = presetElementList.filter((obj) => obj.name === configuredName);
+        if (matched.length === 0) {
+          missingPresets.push(configuredName);
+          continue;
+        }
+        for (const match of matched) {
+          if (!keptPresetIds.has(match.id)) {
+            keptPresetIds.add(match.id);
+            existingPresets.push(match);
+          }
+        }
+      }
 
       if (missingPresets.length > 0) {
         this.platform.log.error(
@@ -968,11 +1409,6 @@ export class WledWsPlatformAccessory {
           controller.name,
         );
       }
-
-      // reduce list with presets to the user configured elements
-      existingPresets = presetElementList.filter((obj) =>
-        configuredPresets.includes(obj.name),
-      );
 
       for (const preset of existingPresets) {
         // add a switch for each preset in Homekit
@@ -986,14 +1422,15 @@ export class WledWsPlatformAccessory {
             preset.name,
             'WLED-PRESET-' + preset.id,
           );
-          presetSwitchService.addOptionalCharacteristic(
-            this.platform.Characteristic.ConfiguredName,
-          );
-          presetSwitchService.setCharacteristic(
-            this.platform.Characteristic.ConfiguredName,
-            preset.name,
-          );
           this.service.addLinkedService(presetSwitchService);
+          servicesChanged = true;
+        }
+        presetSwitchService.setCharacteristic(
+          this.platform.Characteristic.Name,
+          preset.name,
+        );
+        if (this.ensureConfiguredName(presetSwitchService, preset.name)) {
+          servicesChanged = true;
         }
 
         // create a preset object for the callback handler
@@ -1004,6 +1441,7 @@ export class WledWsPlatformAccessory {
           hapService: presetSwitchService,
           controller: controller,
           isPlaylist: preset.isPlaylist,
+          explicitOff: preset.explicitOff,
         };
 
         presetSwitchService
@@ -1024,13 +1462,21 @@ export class WledWsPlatformAccessory {
     }
 
     this.presetList = nextPresetList;
-    this.removeUnusedPresetServices(new Set(existingPresets.map((preset) => preset.id)));
+    if (this.removeUnusedPresetServices(new Set(existingPresets.map((preset) => preset.id)))) {
+      servicesChanged = true;
+    }
+    if (this.updateServiceLabels()) {
+      servicesChanged = true;
+    }
+    if (servicesChanged) {
+      this.persistAccessoryUpdate();
+    }
     this.synchronizePresetSwitches(true);
   }
 
   /**
-   * Callback: each time controller's effects changes this function is called. Effect changes can
-   * triggered by user interaction or other clients
+   * Callback: each time controller's effects list is received this function creates or cleans up
+   * HomeKit switches for the configured effect names.
    */
   onEffectsReceived() {
     const controller = <WledController>this.accessory.context.device;
@@ -1038,6 +1484,104 @@ export class WledWsPlatformAccessory {
       `Received effects for controller %s ${JSON.stringify(this.wledClient.effects)}`,
       controller.name,
     );
+
+    const configuredEffects = this.configuredEffectNames();
+    const nextEffectList: WledControllerEffect[] = [];
+    const keptIds = new Set<string>();
+    let servicesChanged = false;
+
+    if (configuredEffects.length > 0) {
+      const controllerEffects = Array.isArray(this.wledClient.effects)
+        ? this.wledClient.effects
+        : [];
+      const missingEffects: string[] = [];
+
+      for (const configuredName of configuredEffects) {
+        let effectId = controllerEffects.indexOf(configuredName);
+        if (effectId === -1) {
+          effectId = controllerEffects.findIndex(
+            (name) =>
+              typeof name === 'string' &&
+              name.toLowerCase() === configuredName.toLowerCase(),
+          );
+        }
+
+        if (effectId === -1) {
+          missingEffects.push(configuredName);
+          continue;
+        }
+
+        const idKey = String(effectId);
+        if (keptIds.has(idKey)) {
+          continue;
+        }
+        keptIds.add(idKey);
+
+        const effectName = controllerEffects[effectId];
+        const subtype = 'WLED-EFFECT-' + effectId;
+        let effectSwitchService = this.accessory.getServiceById(
+          this.platform.Service.Switch,
+          subtype,
+        );
+        if (effectSwitchService === undefined) {
+          effectSwitchService = this.accessory.addService(
+            this.platform.Service.Switch,
+            effectName,
+            subtype,
+          );
+          this.service.addLinkedService(effectSwitchService);
+          servicesChanged = true;
+        }
+        effectSwitchService.setCharacteristic(
+          this.platform.Characteristic.Name,
+          effectName,
+        );
+        if (this.ensureConfiguredName(effectSwitchService, effectName)) {
+          servicesChanged = true;
+        }
+
+        const wledControllerEffect: WledControllerEffect = {
+          id: effectId,
+          name: effectName,
+          on: false,
+          hapService: effectSwitchService,
+          controller,
+        };
+
+        effectSwitchService
+          .getCharacteristic(this.platform.Characteristic.On)
+          .onGet(() => this.getEffect(wledControllerEffect))
+          .onSet((value) => this.setEffect(wledControllerEffect, value));
+
+        nextEffectList.push(wledControllerEffect);
+        this.platform.log.debug(
+          'Added effect switch %s (id:%s) for controller %s',
+          effectName,
+          effectId,
+          controller.name,
+        );
+      }
+
+      if (missingEffects.length > 0) {
+        this.platform.log.error(
+          'Configured effect(s) %s not supported by controller %s',
+          missingEffects,
+          controller.name,
+        );
+      }
+    }
+
+    this.effectList = nextEffectList;
+    if (this.removeUnusedEffectServices(keptIds)) {
+      servicesChanged = true;
+    }
+    if (this.updateServiceLabels()) {
+      servicesChanged = true;
+    }
+    if (servicesChanged) {
+      this.persistAccessoryUpdate();
+    }
+    this.synchronizeEffectSwitches(true);
   }
 
   /**
@@ -1390,5 +1934,6 @@ export class WledWsPlatformAccessory {
       
       
     this.ledState.LightCapability = lc;
+    this.persistAccessoryUpdate();
   }
 }

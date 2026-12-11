@@ -4,9 +4,12 @@ import { Service } from 'homebridge';
 export interface WledController {
   name: string;
   address: string;
-  presets: string;
-  showRealTimeModeButton: boolean;
-  resetRealTimeModeAfterStream: boolean;
+  presets?: string;
+  effects?: string;
+  turnOffWledWithPreset?: boolean;
+  turnOffWledWithEffect?: boolean;
+  showRealTimeModeButton?: boolean;
+  resetRealTimeModeAfterStream?: boolean;
 }
 
 export enum LightCapability {
@@ -25,4 +28,13 @@ export interface WledControllerPreset {
   hapService: Service;
   controller: WledController;
   isPlaylist: boolean;
+  explicitOff: boolean;
+}
+
+export interface WledControllerEffect {
+  id: number;
+  name: string;
+  on: boolean;
+  hapService: Service;
+  controller: WledController;
 }

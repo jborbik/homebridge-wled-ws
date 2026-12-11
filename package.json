@@ -1,13 +1,13 @@
 {
-  "private": false,
+  "private": true,
   "displayName": "Homebridge Wled Ws",
   "name": "homebridge-wled-ws",
-  "version": "0.0.28",
-  "description": "WLED strips plugin for Homebridge",
+  "version": "0.1.0",
+  "description": "WLED strips plugin for Homebridge (fork with multi-segment, native effects, and Apple Home fixes)",
   "license": "Apache-2.0",
   "author": "smhex <smhex@mailbox.org>",
   "maintainers": [
-    "smhex"
+    "jborbik"
   ],
   "keywords": [
     "homebridge-plugin",
@@ -17,10 +17,10 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/smhex/homebridge-wled-ws.git"
+    "url": "git+https://github.com/jborbik/homebridge-wled-ws.git"
   },
   "bugs": {
-    "url": "https://github.com/smhex/homebridge-wled-ws/issues"
+    "url": "https://github.com/jborbik/homebridge-wled-ws/issues"
   },
   "engines": {
     "node": "^20.19.0 || ^22.14.0 || ^24.0.0 || ^26.0.0",
@@ -32,20 +32,17 @@
     "lint:fix": "eslint src test --fix --max-warnings=0",
     "watch": "npm run build && npm link && node scripts/watch.cjs",
     "build": "rimraf ./dist && tsc",
+    "prepare": "npm run build",
     "prepublishOnly": "npm run lint && npm run build",
     "test": "tsc --project tsconfig.test.json && node --experimental-vm-modules node_modules/jest/bin/jest.js --detectOpenHandles"
   },
   "dependencies": {
-    "glob": "^14.0.3",
     "wled-client": "^0.22.1"
   },
   "overrides": {
     "@istanbuljs/load-nyc-config": {
       "js-yaml": "^4.3.2"
     }
-  },
-  "publishConfig": {
-    "@smhex:registry": "https://npm.pkg.github.com"
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",

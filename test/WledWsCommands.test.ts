@@ -53,7 +53,7 @@ describe('WledWsPlatformAccessory failed commands', () => {
     ['setBrightness', 50, 'setBrightness'],
     ['setHue', 120, 'setColor'],
     ['setSaturation', 50, 'setColor'],
-    ['setColorTemperature', 250, 'updateSegment'],
+    ['setColorTemperature', 250, 'updateState'],
     ['liveSetOn', true, 'allowLiveData'],
     ['liveSetOn', false, 'ignoreLiveData'],
   ] as const)('reports a failed %s(%s) command', async (handler, value, command) => {
@@ -80,12 +80,12 @@ describe('WledWsPlatformAccessory failed commands', () => {
   });
 
   it('rejects a failed preset change', async () => {
-    clients[0].setPreset.mockImplementation(noTransport);
+    clients[0].updateState.mockImplementation(noTransport);
     clients[0].emit('update:presets');
     const preset = instance['presetList'].find((item) => item.id === '1')!;
 
     await expect(instance.setPreset(preset, true)).rejects.toBeInstanceOf(HapStatusError);
-    expect(clients[0].setPreset).toHaveBeenCalledWith('1');
+    expect(clients[0].updateState).toHaveBeenCalledWith({ on: true, presetId: 1 });
     expect(preset.on).toBe(false);
   });
 });

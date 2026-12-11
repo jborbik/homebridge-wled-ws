@@ -43,7 +43,10 @@ Using Homebridge's integrated JSON Editor requires the following configuration e
         {
             "name": "My WLED Controller",
             "address": "192.168.1.100",
+            "effects": "Breathe,Colorloop,Rainbow,Candle",
+            "turnOffWledWithEffect": false,
             "presets": "DoorClosed,DoorOpen",
+            "turnOffWledWithPreset": false,
             "showRealTimeModeButton": false,
             "resetRealTimeModeAfterStream": true
         }
@@ -57,7 +60,10 @@ Using Homebridge's integrated JSON Editor requires the following configuration e
 | :----------| :-------------------------- |:---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | name       | Name of the WLED controller | This name is used for the acessory in Homekit and for the Homebridge logs                                                                                                              |
 | address    | IP address or host name     | Enter the address of the controller - make sure it is the same which is shown as Client IP in the WLED Wifi settings                                                                   |
+| effects    | list of effects             | Enter a comma separated list of WLED effect names. A switch will be created in HomeKit for each effect, updating all active segments without modifying color or per-segment brightness |
+| turnOffWledWithEffect | True or False | If enabled (=True), turning off an effect switch powers off WLED. If disabled (=False, default), it reverts all active segments to Solid (`fx: 0`) |
 | presets    | list of presets     | Enter a comma separated list of presets. A switch will be created in Homekit for each preset                                                                                           |
+| turnOffWledWithPreset | True or False | If enabled (=True), turning off a preset switch powers off WLED. If disabled (=False, default), it reverts all active segments to Solid (`fx: 0`) |
 | logging    | True or False               | If enabled (=True) WLED's JSON data will be logged. Leave it disabled if everything works as expected. If you want to file an issue on Github turn it on for later analysis            |
 | showRealTimeModeButton | True or False | If enabled (=True) a switch will be created in Homekit to enable/disable real-time mode. This is useful if you sometimes want to disable the real time mode.                           |
 | resetRealTimeModeAfterStream | True or False | If disabled (=True) the showRealTimeModeButton Switch controls the state of the realtime mode. If enabled realtime mode always turns back on, after finising a real time mode session. |
@@ -72,8 +78,8 @@ Before starting the implementation of this plugin I intended to use WLED's MQTT 
 
 ## Limitations
 
-1. WLED supports segments, however the created Homekit accessory only controls the first (main) segment
-2. The brightness is set for the whole strip, brightness per segment is ignored
+1. Color, color temperature, and effect updates apply jointly across all active segments while preserving per-segment brightness; state feedback is read from `mainseg` (falling back to segment `0`)
+2. Brightness adjusts global strip brightness rather than individual segment brightness
 
 
 ## WLED Compatibility Notes

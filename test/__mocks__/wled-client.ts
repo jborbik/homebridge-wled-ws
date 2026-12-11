@@ -6,6 +6,8 @@ export class WLEDClient {
   setBrightness = jest.fn();
   setColor = jest.fn();
   setPreset = jest.fn();
+  setEffect = jest.fn();
+  updateState = jest.fn();
   disconnect = jest.fn();
   refreshPresets = jest.fn();
   refreshEffects = jest.fn();

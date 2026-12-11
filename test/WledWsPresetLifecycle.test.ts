@@ -122,7 +122,7 @@ describe('preset state across controller events and cached services', () => {
     expect(service('1')).toBeUndefined();
     await expect(oldGet()).resolves.toBe(false);
     await expect(oldSet(true)).rejects.toBeInstanceOf(HapStatusError);
-    expect(clients[0].setPreset).not.toHaveBeenCalled();
+    expect(clients[0].updateState).not.toHaveBeenCalled();
     expect(instance['presetList'].map((preset) => preset.id)).toEqual(['2']);
   });
 
@@ -131,7 +131,7 @@ describe('preset state across controller events and cached services', () => {
     clients[0].emit('update:state');
     clients[0].emit('update:presets');
     let completeWrite!: () => void;
-    clients[0].setPreset.mockImplementationOnce(() => new Promise<void>((resolve) => { completeWrite = resolve; }));
+    clients[0].updateState.mockImplementationOnce(() => new Promise<void>((resolve) => { completeWrite = resolve; }));
     const write = setHandler('1')(true);
     const rejected = expect(write).rejects.toBeInstanceOf(HapStatusError);
     clients[0].emit('update:presets');
@@ -140,7 +140,19 @@ describe('preset state across controller events and cached services', () => {
     await expect(getHandler('1')()).resolves.toBe(false);
   });
 
-  it('propagates a failed power-off command without changing the reported preset state', async () => {
+  it('propagates a failed revert-to-solid command without changing the reported preset state', async () => {
+    await createInstance();
+    clients[0].state.presetId = 1;
+    clients[0].emit('update:state');
+    clients[0].emit('update:presets');
+    clients[0].updateState.mockRejectedValueOnce(new Error('transport failed'));
+
+    await expect(setHandler('1')(false)).rejects.toBeInstanceOf(HapStatusError);
+    await expect(getHandler('1')()).resolves.toBe(true);
+  });
+
+  it('propagates a failed power-off command when turnOffWledWithPreset is enabled', async () => {
+    accessory.context.device.turnOffWledWithPreset = true;
     await createInstance();
     clients[0].state.presetId = 1;
     clients[0].emit('update:state');
@@ -162,7 +174,7 @@ describe('preset state across controller events and cached services', () => {
     expect(accessory.mainService.removeLinkedService).toHaveBeenCalledWith(cached);
     expect(accessory.removeService).not.toHaveBeenCalledWith(live);
     expect(service('1')).toBeUndefined();
-    expect(clients[0].setPreset).not.toHaveBeenCalled();
+    expect(clients[0].updateState).not.toHaveBeenCalled();
     await flushPromises();
   });
 

@@ -29,6 +29,7 @@ const createClient = () => Object.assign(new EventEmitter(), {
   init: jest.fn().mockResolvedValue(true),
   disconnect: jest.fn(),
   setPreset: jest.fn().mockResolvedValue(undefined),
+  updateState: jest.fn().mockResolvedValue(undefined),
   turnOff: jest.fn().mockResolvedValue(undefined),
   WSAPI: {
     websocket: Object.assign(new EventEmitter(), {
@@ -61,7 +62,12 @@ describe('preset writes through the real HomeKit characteristic lifecycle', () =
   let platform: any;
 
   beforeEach(async () => {
-    platform = { Service: hap.Service, Characteristic: hap.Characteristic, log, api: { hap } };
+    platform = {
+      Service: hap.Service,
+      Characteristic: hap.Characteristic,
+      log,
+      api: { hap, updatePlatformAccessories: jest.fn() },
+    };
     jest.useFakeTimers();
     jest.clearAllMocks();
     client = createClient();
@@ -93,7 +99,7 @@ describe('preset writes through the real HomeKit characteristic lifecycle', () =
   });
 
   it('resets each playlist trigger after HAP completes the write, even with an unchanged playlist ID', async () => {
-    client.setPreset.mockImplementation(async () => {
+    client.updateState.mockImplementation(async () => {
       // Real WLED responses may arrive before the command promise resolves.
       // HAP still writes true after awaiting the plugin's onSet handler.
       client.emit('update:state');
@@ -101,7 +107,7 @@ describe('preset writes through the real HomeKit characteristic lifecycle', () =
 
     for (let trigger = 1; trigger <= 2; trigger++) {
       await playlistOn.handleSetRequest(true);
-      expect(client.setPreset).toHaveBeenNthCalledWith(trigger, '3');
+      expect(client.updateState).toHaveBeenNthCalledWith(trigger, { on: true, presetId: 3 });
       expect(playlistOn.value).toBe(true);
 
       jest.advanceTimersByTime(0);
@@ -111,6 +117,7 @@ describe('preset writes through the real HomeKit characteristic lifecycle', () =
 
     await playlistOn.handleSetRequest(false);
     expect(client.turnOff).not.toHaveBeenCalled();
+    expect(client.updateState).toHaveBeenCalledTimes(2);
     expect(client.state.on).toBe(true);
   });
 
@@ -118,10 +125,10 @@ describe('preset writes through the real HomeKit characteristic lifecycle', () =
     const failure = new Error('simulated write failure');
     const playlist = instance['presetList'].find((preset) => preset.id === '3')!;
 
-    client.setPreset.mockRejectedValueOnce(failure);
+    client.updateState.mockRejectedValueOnce(failure);
     await expect(instance.setPreset(playlist, true)).rejects.toBeInstanceOf(hap.HapStatusError);
 
-    client.setPreset.mockRejectedValueOnce(failure);
+    client.updateState.mockRejectedValueOnce(failure);
     await expect(playlistOn.handleSetRequest(true))
       .rejects.toBe(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
 
@@ -138,7 +145,7 @@ describe('preset writes through the real HomeKit characteristic lifecycle', () =
     const presetOn = accessory.getServiceById(hap.Service.Switch, 'WLED-PRESET-1')
       .getCharacteristic(hap.Characteristic.On);
     const preset = instance['presetList'].find((item) => item.id === '1')!;
-    client.setPreset.mockImplementation(async () => {
+    client.updateState.mockImplementation(async () => {
       client.state.on = on;
       client.state.presetId = presetId;
       client.emit('update:state');
@@ -165,7 +172,7 @@ describe('preset writes through the real HomeKit characteristic lifecycle', () =
   });
 
   it('keeps the deferred playlist reset when the preset list refreshes during HAP completion', async () => {
-    client.setPreset.mockImplementation(async () => {
+    client.updateState.mockImplementation(async () => {
       // Refresh after the plugin finishes the write but before HAP stores the requested value.
       Promise.resolve().then(() => Promise.resolve().then(() => client.emit('update:presets')));
     });

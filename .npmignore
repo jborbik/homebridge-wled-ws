@@ -1,16 +1,21 @@
-# Ignore source code
+# Ignore source code and tests
 src
+test
+scripts
 
 # ------------- Defaults ------------- #
 
 # gitHub actions
 .github
 
-# eslint
+# eslint / jest
 .eslintrc
+eslint.config.mjs
+jest.config.mjs
 
 # typescript
 tsconfig.json
+tsconfig.test.json
 
 # vscode
 .vscode
