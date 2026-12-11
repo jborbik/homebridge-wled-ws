@@ -92,6 +92,22 @@ describe('WledWsPlatformAccessory multi-segment, coalescing, and HSV stability',
     expect((results[1] as PromiseRejectedResult).reason).toBeInstanceOf(HapStatusError);
   });
 
+  it('rejects pending coalesced color writes without sending if disconnect() runs before flush', async () => {
+    initFourSegments(3);
+    clients[0].setColor.mockClear();
+
+    const huePromise = instance.setHue(180);
+    const satPromise = instance.setSaturation(75);
+    instance.disconnect();
+
+    const results = await Promise.allSettled([huePromise, satPromise]);
+    expect(clients[0].setColor).not.toHaveBeenCalled();
+    expect(results[0].status).toBe('rejected');
+    expect(results[1].status).toBe('rejected');
+    expect((results[0] as PromiseRejectedResult).reason).toBeInstanceOf(HapStatusError);
+    expect((results[1] as PromiseRejectedResult).reason).toBeInstanceOf(HapStatusError);
+  });
+
   it('filters out inactive segments (stop === 0 or stop <= start) and preserves sparse IDs', async () => {
     clients[0].info.leds.lightCapabilities = 3;
     clients[0].state.segments = [

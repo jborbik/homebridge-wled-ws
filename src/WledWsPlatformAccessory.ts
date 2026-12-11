@@ -90,6 +90,9 @@ export class WledWsPlatformAccessory {
     // set the service name, this is what is displayed as the default name on the Home app
     // in this example we are using the name we stored in the `accessory.context` in the `discoverDevices` method.
     // in case more services are added, this one will be our primary service
+    if (this.service.displayName !== controller.name) {
+      this.service.displayName = controller.name;
+    }
     this.service.setCharacteristic(
       this.platform.Characteristic.Name,
       controller.name,
@@ -106,19 +109,46 @@ export class WledWsPlatformAccessory {
       .onSet(this.setOn.bind(this))
       .onGet(this.getOn.bind(this));
 
-    // Set initial accessory information - this will be overwritten as soon as the controller is connected
-    this.accessory
-      .getService(this.platform.Service.AccessoryInformation)!
-      .setCharacteristic(
+    // Set initial accessory information without overwriting valid cached hardware metadata
+    const infoService = this.accessory.getService(
+      this.platform.Service.AccessoryInformation,
+    );
+    if (infoService) {
+      this.ensureAccessoryInfoDefault(
+        infoService,
         this.platform.Characteristic.Manufacturer,
         PLUGIN_AUTHOR,
-      )
-      .setCharacteristic(this.platform.Characteristic.Model, PLUGIN_NAME)
-      .setCharacteristic(
+        (value) =>
+          typeof value === 'string' &&
+          value.length > 0 &&
+          value !== 'Default-Manufacturer',
+      );
+      this.ensureAccessoryInfoDefault(
+        infoService,
+        this.platform.Characteristic.Model,
+        PLUGIN_NAME,
+        (value) =>
+          typeof value === 'string' &&
+          value.length > 0 &&
+          value !== 'Default-Model',
+      );
+      this.ensureAccessoryInfoDefault(
+        infoService,
         this.platform.Characteristic.FirmwareRevision,
         '0.0.0',
-      )
-      .setCharacteristic(this.platform.Characteristic.SerialNumber, 'not set');
+        (value) => typeof value === 'string' && /^\d+\.\d+(?:\.\d+)?/.test(value),
+      );
+      this.ensureAccessoryInfoDefault(
+        infoService,
+        this.platform.Characteristic.SerialNumber,
+        'not set',
+        (value) =>
+          typeof value === 'string' &&
+          value.length > 0 &&
+          value !== 'Default-SerialNumber' &&
+          value !== 'not set',
+      );
+    }
 
     // check if real time mode button should be shown
     if (controller.showRealTimeModeButton) {
@@ -255,6 +285,52 @@ export class WledWsPlatformAccessory {
   }
 
   /**
+   * Initializes an AccessoryInformation characteristic only when missing or still a placeholder.
+   */
+  private ensureAccessoryInfoDefault(
+    infoService: Service,
+    characteristic: Parameters<Service['getCharacteristic']>[0] &
+      Parameters<Service['testCharacteristic']>[0],
+    defaultValue: string,
+    isValidExisting: (value: unknown) => boolean,
+  ) {
+    const hasCharacteristic = typeof infoService.testCharacteristic === 'function'
+      ? infoService.testCharacteristic(characteristic)
+      : false;
+    if (hasCharacteristic) {
+      const existing = infoService.getCharacteristic(characteristic)?.value;
+      if (isValidExisting(existing)) {
+        return;
+      }
+    }
+    infoService.setCharacteristic(characteristic, defaultValue);
+  }
+
+  /**
+   * Registers an optional characteristic once to avoid duplicate optionalCharacteristics entries.
+   */
+  private ensureOptionalCharacteristic(
+    service: Service,
+    characteristic: Parameters<Service['addOptionalCharacteristic']>[0],
+  ) {
+    if (typeof service.addOptionalCharacteristic !== 'function') {
+      return;
+    }
+    const uuid = (characteristic as unknown as { UUID?: string }).UUID;
+    const existingOptional = (
+      service as unknown as { optionalCharacteristics?: Array<{ UUID?: string }> }
+    ).optionalCharacteristics;
+    if (
+      uuid &&
+      Array.isArray(existingOptional) &&
+      existingOptional.some((item) => item?.UUID === uuid)
+    ) {
+      return;
+    }
+    service.addOptionalCharacteristic(characteristic);
+  }
+
+  /**
    * Ensures a service has a ConfiguredName characteristic without overwriting a non-empty user name.
    */
   private ensureConfiguredName(service: Service, name: string): boolean {
@@ -270,9 +346,8 @@ export class WledWsPlatformAccessory {
       if (typeof existing === 'string' && existing.length > 0) {
         return false;
       }
-    }
-    if (typeof service.addOptionalCharacteristic === 'function') {
-      service.addOptionalCharacteristic(configuredName);
+    } else {
+      this.ensureOptionalCharacteristic(service, configuredName);
     }
     service.setCharacteristic(configuredName, name);
     return true;
@@ -294,9 +369,8 @@ export class WledWsPlatformAccessory {
       if (existing === index) {
         return false;
       }
-    }
-    if (typeof service.addOptionalCharacteristic === 'function') {
-      service.addOptionalCharacteristic(indexCharacteristic);
+    } else {
+      this.ensureOptionalCharacteristic(service, indexCharacteristic);
     }
     service.setCharacteristic(indexCharacteristic, index);
     return true;
@@ -350,11 +424,17 @@ export class WledWsPlatformAccessory {
       addUnique(preset.hapService);
     }
     for (const svc of this.accessory.services) {
-      if (
-        svc.subtype === 'WLED-LIVE' ||
-        svc.subtype?.startsWith('WLED-EFFECT-') ||
-        svc.subtype?.startsWith('WLED-PRESET-')
-      ) {
+      if (svc.subtype === 'WLED-LIVE') {
+        addUnique(svc);
+      }
+    }
+    for (const svc of this.accessory.services) {
+      if (svc.subtype?.startsWith('WLED-EFFECT-')) {
+        addUnique(svc);
+      }
+    }
+    for (const svc of this.accessory.services) {
+      if (svc.subtype?.startsWith('WLED-PRESET-')) {
         addUnique(svc);
       }
     }
@@ -585,7 +665,7 @@ export class WledWsPlatformAccessory {
       const client = this.wledClient;
       this.pendingColorUpdate = Promise.resolve().then(async () => {
         this.pendingColorUpdate = null;
-        if (!this.connectionEstablished || client !== this.wledClient) {
+        if (this.connectionClosed || !this.connectionEstablished || client !== this.wledClient) {
           this.platform.log.error('No connection to controller %s', controller.name);
           throw new this.platform.api.hap.HapStatusError(
             this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE,
@@ -1058,6 +1138,7 @@ export class WledWsPlatformAccessory {
 
       this.clearHeartbeat();
       this.connectionClosed = true;
+      this.connectionEstablished = false;
       this.wledClient.disconnect();
     }
   }

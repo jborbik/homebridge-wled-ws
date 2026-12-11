@@ -119,9 +119,21 @@ export class WledWsHomebridgePlatform implements DynamicPlatformPlugin {
 
           if (this.api.hap.Categories?.LIGHTBULB !== undefined) {
             existingAccessory.category = this.api.hap.Categories.LIGHTBULB;
+            const hapAccessory = (
+              existingAccessory as unknown as {
+                _associatedHAPAccessory?: { category?: number };
+              }
+            )._associatedHAPAccessory;
+            if (hapAccessory) {
+              hapAccessory.category = this.api.hap.Categories.LIGHTBULB;
+            }
           }
           if (existingAccessory.displayName !== controller.name) {
-            existingAccessory.displayName = controller.name;
+            if (typeof existingAccessory.updateDisplayName === 'function') {
+              existingAccessory.updateDisplayName(controller.name);
+            } else {
+              existingAccessory.displayName = controller.name;
+            }
           }
 
           // always update the accessory.context

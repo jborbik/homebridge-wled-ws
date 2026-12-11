@@ -2,13 +2,16 @@ jest.mock('wled-client', () => ({ WLEDClient: jest.fn() }));
 
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { WLEDClient } from 'wled-client';
 import { WledWsHomebridgePlatform } from '../src/WledWsHomebridgePlatform';
 import { WledWsPlatformAccessory } from '../src/WledWsPlatformAccessory';
 
-const homebridgeRequire = createRequire(require.resolve('homebridge'));
+const homebridgeEntry = require.resolve('homebridge');
+const homebridgeRequire = createRequire(homebridgeEntry);
 let hap: any;
+let PlatformAccessoryClass: any;
 
 beforeAll(async () => {
   let hapPath: string;
@@ -22,6 +25,10 @@ beforeAll(async () => {
   }
   const imported = await import(pathToFileURL(hapPath).href);
   hap = imported.default ?? imported;
+  const paModule = await import(
+    pathToFileURL(join(dirname(homebridgeEntry), 'platformAccessory.js')).href
+  );
+  PlatformAccessoryClass = paModule.PlatformAccessory ?? paModule.default?.PlatformAccessory;
 });
 
 const createClient = () =>
@@ -321,5 +328,141 @@ describe('Apple Home polish with real HAP services', () => {
     expect(updatePlatformAccessories).toHaveBeenCalledWith([cached]);
 
     platform.disconnectDevices();
+  });
+
+  it('persists LIGHTBULB category, Lightbulb displayName, valid cached AccessoryInformation, and avoids duplicate optionalCharacteristics on real PlatformAccessory serialization', () => {
+    const legacy = new PlatformAccessoryClass(
+      'Old Bench',
+      hap.uuid.generate('wled-8a3ef8.local'),
+      hap.Categories.OTHER,
+    );
+    legacy._associatedPlugin = 'homebridge-wled-ws';
+    legacy._associatedPlatform = 'wled-ws';
+    legacy.context = {
+      device: { name: 'Old Bench', address: 'wled-8a3ef8.local', presets: 'Solid' },
+    };
+    // Simulate legacy upstream Lightbulb created without a displayName and invalid FirmwareRevision '0'
+    legacy.addService(hap.Service.Lightbulb);
+    legacy
+      .getService(hap.Service.AccessoryInformation)
+      .setCharacteristic(hap.Characteristic.Manufacturer, 'GLEDOPTO')
+      .setCharacteristic(hap.Characteristic.Model, 'GL-C-010WL-D')
+      .setCharacteristic(hap.Characteristic.SerialNumber, '04b2478a3ef8')
+      .setCharacteristic(hap.Characteristic.FirmwareRevision, '0');
+    // Cached preset before cached effect in services array
+    const cachedPreset = legacy.addService(hap.Service.Switch, 'Solid', 'WLED-PRESET-1');
+    cachedPreset.addOptionalCharacteristic(hap.Characteristic.ConfiguredName);
+    cachedPreset.setCharacteristic(hap.Characteristic.ConfiguredName, 'Solid');
+    legacy.addService(hap.Service.Switch, 'Breathe', 'WLED-EFFECT-2');
+
+    const serializedLegacy = PlatformAccessoryClass.serialize(legacy);
+    expect(serializedLegacy.category).toBe(hap.Categories.OTHER);
+
+    const restored = PlatformAccessoryClass.deserialize(serializedLegacy);
+    let launchCallback: (() => void) | undefined;
+    const api = {
+      hap,
+      on: jest.fn((event: string, cb: () => void) => {
+        if (event === 'didFinishLaunching') {
+          launchCallback = cb;
+        }
+      }),
+      updatePlatformAccessories,
+      registerPlatformAccessories: jest.fn(),
+      unregisterPlatformAccessories: jest.fn(),
+      platformAccessory: PlatformAccessoryClass,
+    };
+
+    const platform = new WledWsHomebridgePlatform(
+      log as any,
+      {
+        name: 'wled-ws',
+        logging: false,
+        controllers: [
+          {
+            name: 'WLED TV Bench',
+            address: 'wled-8a3ef8.local',
+            effects: 'Breathe',
+            presets: 'Solid',
+          },
+        ],
+      } as any,
+      api as any,
+    );
+
+    platform.configureAccessory(restored);
+    launchCallback!();
+
+    const serializedAfterRestore = PlatformAccessoryClass.serialize(restored);
+    expect(serializedAfterRestore.category).toBe(hap.Categories.LIGHTBULB);
+    expect(serializedAfterRestore.displayName).toBe('WLED TV Bench');
+
+    const lbJson = serializedAfterRestore.services.find((s: any) => s.constructorName === 'Lightbulb');
+    expect(lbJson.displayName).toBe('WLED TV Bench');
+
+    // Valid cached hardware metadata preserved offline; invalid FirmwareRevision '0' normalized to '0.0.0'
+    const infoService = restored.getService(hap.Service.AccessoryInformation);
+    expect(infoService.getCharacteristic(hap.Characteristic.Manufacturer).value).toBe('GLEDOPTO');
+    expect(infoService.getCharacteristic(hap.Characteristic.Model).value).toBe('GL-C-010WL-D');
+    expect(infoService.getCharacteristic(hap.Characteristic.SerialNumber).value).toBe('04b2478a3ef8');
+    expect(infoService.getCharacteristic(hap.Characteristic.FirmwareRevision).value).toBe('0.0.0');
+
+    // Stable index order: Lightbulb (1), Effect (2), Preset (3) even before controller replies
+    const breatheBefore = restored.getServiceById(hap.Service.Switch, 'WLED-EFFECT-2');
+    const solidBefore = restored.getServiceById(hap.Service.Switch, 'WLED-PRESET-1');
+    expect(breatheBefore.getCharacteristic(hap.Characteristic.ServiceLabelIndex).value).toBe(2);
+    expect(solidBefore.getCharacteristic(hap.Characteristic.ServiceLabelIndex).value).toBe(3);
+
+    // Controller connects and updates FirmwareRevision to '0.15.1' and sends effects/presets
+    client.emit('open');
+    client.emit('update:state');
+    client.emit('update:info');
+    client.emit('update:effects');
+    client.emit('update:presets');
+
+    // ServiceLabelIndex order did not flip and optionalCharacteristics were never duplicated
+    expect(breatheBefore.getCharacteristic(hap.Characteristic.ServiceLabelIndex).value).toBe(2);
+    expect(solidBefore.getCharacteristic(hap.Characteristic.ServiceLabelIndex).value).toBe(3);
+
+    const serializedFinal = PlatformAccessoryClass.serialize(restored);
+    for (const svc of serializedFinal.services) {
+      const configuredNames = svc.optionalCharacteristics.filter(
+        (c: any) => c.UUID === hap.Characteristic.ConfiguredName.UUID,
+      );
+      const labelIndices = svc.optionalCharacteristics.filter(
+        (c: any) => c.UUID === hap.Characteristic.ServiceLabelIndex.UUID,
+      );
+      expect(configuredNames.length).toBeLessThanOrEqual(1);
+      expect(labelIndices.length).toBeLessThanOrEqual(1);
+    }
+
+    // Second restart preserves valid cached FirmwareRevision '0.15.1' even while offline
+    platform.disconnectDevices();
+    const restored2 = PlatformAccessoryClass.deserialize(serializedFinal);
+    const platform2 = new WledWsHomebridgePlatform(
+      log as any,
+      {
+        name: 'wled-ws',
+        logging: false,
+        controllers: [
+          {
+            name: 'WLED TV Bench',
+            address: 'wled-8a3ef8.local',
+            effects: 'Breathe',
+            presets: 'Solid',
+          },
+        ],
+      } as any,
+      api as any,
+    );
+    platform2.configureAccessory(restored2);
+    launchCallback!();
+    expect(
+      restored2
+        .getService(hap.Service.AccessoryInformation)
+        .getCharacteristic(hap.Characteristic.FirmwareRevision).value,
+    ).toBe('0.15.1');
+
+    platform2.disconnectDevices();
   });
 });
