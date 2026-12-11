@@ -8,6 +8,7 @@ export interface WledController {
   effects?: string;
   turnOffWledWithPreset?: boolean;
   turnOffWledWithEffect?: boolean;
+  separateSwitchAccessory?: boolean;
   showRealTimeModeButton?: boolean;
   resetRealTimeModeAfterStream?: boolean;
 }

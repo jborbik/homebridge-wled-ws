@@ -60,6 +60,12 @@
               "default": false,
               "description": "If enabled, turning off a preset switch powers off the WLED controller. If disabled (default), it reverts active segments to Solid (effect 0)."
             },
+            "separateSwitchAccessory": {
+              "title": "Separate Switch Accessory (2 Tiles)",
+              "type": "boolean",
+              "default": false,
+              "description": "If enabled, effects, presets, and realtime switches are exposed on a separate companion accessory (e.g. '<Name> Effects') so the main Lightbulb stays a standalone 1-tap On/Off tile in Apple Home."
+            },
             "showRealTimeModeButton": {
               "title": "Realtime Mode Button",
               "type": "boolean",
@@ -132,6 +138,10 @@
                 },
                 {
                   "key": "controllers[].turnOffWledWithPreset",
+                  "notitle": false
+                },
+                {
+                  "key": "controllers[].separateSwitchAccessory",
                   "notitle": false
                 },
                 {

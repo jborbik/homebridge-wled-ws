@@ -465,4 +465,189 @@ describe('Apple Home polish with real HAP services', () => {
 
     platform2.disconnectDevices();
   });
+
+  it('splits Lightbulb and effect switches into 2 accessories when separateSwitchAccessory=true and cleans up on disable', async () => {
+    // Start with a cached 1-tile accessory that already has 4 effects + ServiceLabel (simulating upgrade from v0.1.0)
+    const combined = new PlatformAccessoryClass(
+      'WLED TV Bench',
+      hap.uuid.generate('wled-8a3ef8.local'),
+      hap.Categories.LIGHTBULB,
+    );
+    combined._associatedPlugin = 'homebridge-wled-ws';
+    combined._associatedPlatform = 'wled-ws';
+    combined.context = {
+      device: {
+        name: 'WLED TV Bench',
+        address: 'wled-8a3ef8.local',
+        effects: 'Breathe,Colorloop,Rainbow,Candle',
+        presets: '',
+      },
+    };
+    const origLb = combined.addService(hap.Service.Lightbulb, 'WLED TV Bench');
+    origLb.addOptionalCharacteristic(hap.Characteristic.ServiceLabelIndex);
+    origLb.setCharacteristic(hap.Characteristic.ServiceLabelIndex, 1);
+    const origLabel = combined.addService(hap.Service.ServiceLabel);
+    origLabel.setCharacteristic(
+      hap.Characteristic.ServiceLabelNamespace,
+      hap.Characteristic.ServiceLabelNamespace.ARABIC_NUMERALS,
+    );
+    const origSwitch = combined.addService(hap.Service.Switch, 'Breathe', 'WLED-EFFECT-2');
+    origLb.addLinkedService(origSwitch);
+
+    const serializedCombined = PlatformAccessoryClass.serialize(combined);
+    const restoredMain = PlatformAccessoryClass.deserialize(serializedCombined);
+
+    let launchCallback: (() => void) | undefined;
+    const registerPlatformAccessories = jest.fn((pluginName: string, platformName: string, accs: any[]) => {
+      for (const acc of accs) {
+        acc._associatedPlugin = pluginName;
+        acc._associatedPlatform = platformName;
+      }
+    });
+    const unregisterPlatformAccessories = jest.fn();
+    const api = {
+      hap,
+      on: jest.fn((event: string, cb: () => void) => {
+        if (event === 'didFinishLaunching') {
+          launchCallback = cb;
+        }
+      }),
+      updatePlatformAccessories,
+      registerPlatformAccessories,
+      unregisterPlatformAccessories,
+      platformAccessory: PlatformAccessoryClass,
+    };
+
+    const platform = new WledWsHomebridgePlatform(
+      log as any,
+      {
+        name: 'wled-ws',
+        logging: false,
+        controllers: [
+          {
+            name: 'WLED TV Bench',
+            address: 'wled-8a3ef8.local',
+            effects: 'Breathe,Colorloop,Rainbow,Candle',
+            presets: '',
+            turnOffWledWithEffect: false,
+            separateSwitchAccessory: true,
+          },
+        ],
+      } as any,
+      api as any,
+    );
+
+    platform.configureAccessory(restoredMain);
+    launchCallback!();
+
+    // Only one WLEDClient created for both accessories
+    expect(WLEDClient).toHaveBeenCalledTimes(1);
+
+    // Companion switch accessory registered with Categories.SWITCH
+    expect(registerPlatformAccessories).toHaveBeenCalledTimes(1);
+    const registeredList = registerPlatformAccessories.mock.calls[0][2];
+    expect(registeredList).toHaveLength(1);
+    const switchAcc = registeredList[0];
+    expect(switchAcc.displayName).toBe('WLED TV Bench Effects');
+    expect(switchAcc.UUID).toBe(hap.uuid.generate('wled-8a3ef8.local:switches'));
+    expect(switchAcc.category).toBe(hap.Categories.SWITCH);
+
+    // Main Lightbulb accessory stripped of migrated switches, ServiceLabel, and ServiceLabelIndex
+    expect(restoredMain.getService(hap.Service.ServiceLabel)).toBeUndefined();
+    expect(restoredMain.getServiceById(hap.Service.Switch, 'WLED-EFFECT-2')).toBeUndefined();
+    const mainLb = restoredMain.getService(hap.Service.Lightbulb);
+    expect(mainLb.testCharacteristic(hap.Characteristic.ServiceLabelIndex)).toBe(false);
+
+    // Connect controller and emit info + effects
+    client.emit('open');
+    await new Promise<void>(jest.requireActual('node:timers').setImmediate);
+    client.emit('update:state');
+    client.emit('update:info');
+    client.emit('update:effects');
+
+    // Main accessory stays pure: only AccessoryInformation + Lightbulb
+    const serializedMain = PlatformAccessoryClass.serialize(restoredMain);
+    expect(serializedMain.category).toBe(hap.Categories.LIGHTBULB);
+    expect(serializedMain.services.map((s: any) => s.constructorName)).toEqual([
+      'AccessoryInformation',
+      'Lightbulb',
+    ]);
+
+    // Companion accessory has AccessoryInformation + ServiceLabel + 4 effect switches with indices 1..4
+    const serializedSwitch = PlatformAccessoryClass.serialize(switchAcc);
+    expect(serializedSwitch.category).toBe(hap.Categories.SWITCH);
+    expect(serializedSwitch.services.map((s: any) => s.constructorName)).toEqual([
+      'AccessoryInformation',
+      'ServiceLabel',
+      'Switch',
+      'Switch',
+      'Switch',
+      'Switch',
+    ]);
+    const switchInfo = switchAcc.getService(hap.Service.AccessoryInformation);
+    expect(switchInfo.getCharacteristic(hap.Characteristic.Manufacturer).value).toBe('GLEDOPTO');
+    expect(switchInfo.getCharacteristic(hap.Characteristic.FirmwareRevision).value).toBe('0.15.1');
+    expect(switchInfo.getCharacteristic(hap.Characteristic.SerialNumber).value).toBe('04b2478a3ef8-switches');
+
+    const expectedIndices = [
+      ['WLED-EFFECT-2', 'Breathe', 1],
+      ['WLED-EFFECT-4', 'Colorloop', 2],
+      ['WLED-EFFECT-5', 'Rainbow', 3],
+      ['WLED-EFFECT-6', 'Candle', 4],
+    ] as const;
+    for (const [subtype, name, index] of expectedIndices) {
+      const sw = switchAcc.getServiceById(hap.Service.Switch, subtype);
+      expect(sw).toBeDefined();
+      expect(sw.getCharacteristic(hap.Characteristic.ConfiguredName).value).toBe(name);
+      expect(sw.getCharacteristic(hap.Characteristic.ServiceLabelIndex).value).toBe(index);
+    }
+
+    // Toggling Candle on the companion accessory controls the single shared WLEDClient across all segments
+    const candleOn = switchAcc
+      .getServiceById(hap.Service.Switch, 'WLED-EFFECT-6')
+      .getCharacteristic(hap.Characteristic.On);
+    await candleOn.handleSetRequest(true);
+    jest.advanceTimersByTime(0);
+    expect(candleOn.value).toBe(true);
+    expect(client.updateState).toHaveBeenCalledWith({
+      on: true,
+      segments: [
+        { id: 0, effectId: 6 },
+        { id: 1, effectId: 6 },
+      ],
+    });
+
+    // Disabling separateSwitchAccessory on restart unregisters the companion accessory cleanly
+    platform.disconnectDevices();
+    unregisterPlatformAccessories.mockClear();
+    const restoredMain2 = PlatformAccessoryClass.deserialize(serializedMain);
+    const restoredSwitch2 = PlatformAccessoryClass.deserialize(serializedSwitch);
+    const platform2 = new WledWsHomebridgePlatform(
+      log as any,
+      {
+        name: 'wled-ws',
+        logging: false,
+        controllers: [
+          {
+            name: 'WLED TV Bench',
+            address: 'wled-8a3ef8.local',
+            effects: 'Breathe,Colorloop,Rainbow,Candle',
+            presets: '',
+            separateSwitchAccessory: false,
+          },
+        ],
+      } as any,
+      api as any,
+    );
+    platform2.configureAccessory(restoredMain2);
+    platform2.configureAccessory(restoredSwitch2);
+    launchCallback!();
+
+    expect(unregisterPlatformAccessories).toHaveBeenCalledWith(
+      'homebridge-wled-ws',
+      'wled-ws',
+      [restoredSwitch2],
+    );
+    platform2.disconnectDevices();
+  });
 });

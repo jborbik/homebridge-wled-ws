@@ -70,6 +70,53 @@ export class WledWsHomebridgePlatform implements DynamicPlatformPlugin {
     this.accessories.push(accessory);
   }
 
+  private parseCsvList(value?: string): string[] {
+    return (value || '').split(',').map((item) => item.trim()).filter(Boolean);
+  }
+
+  private hasConfiguredSwitches(controller: WledController): boolean {
+    return Boolean(
+      controller.showRealTimeModeButton ||
+      this.parseCsvList(controller.effects).length > 0 ||
+      this.parseCsvList(controller.presets).length > 0,
+    );
+  }
+
+  private getSwitchAccessoryName(controller: WledController): string {
+    if (this.parseCsvList(controller.effects).length > 0) {
+      return `${controller.name} Effects`;
+    }
+    if (this.parseCsvList(controller.presets).length > 0) {
+      return `${controller.name} Presets`;
+    }
+    return `${controller.name} Controls`;
+  }
+
+  private applyAccessoryCategoryAndName(
+    accessory: PlatformAccessory,
+    name: string,
+    category?: number,
+  ) {
+    if (category !== undefined) {
+      accessory.category = category;
+      const hapAccessory = (
+        accessory as unknown as {
+          _associatedHAPAccessory?: { category?: number };
+        }
+      )._associatedHAPAccessory;
+      if (hapAccessory) {
+        hapAccessory.category = category;
+      }
+    }
+    if (accessory.displayName !== name) {
+      if (typeof accessory.updateDisplayName === 'function') {
+        accessory.updateDisplayName(name);
+      } else {
+        accessory.displayName = name;
+      }
+    }
+  }
+
   /**
    * This is an example method showing how to register discovered accessories.
    * Accessories must only be registered once, previously created accessories
@@ -81,6 +128,8 @@ export class WledWsHomebridgePlatform implements DynamicPlatformPlugin {
     // Configured, but not cached -> Add
     // Configured and cached -> Restore
     // Not configured, but cached -> Remove
+    const activeAccessoryUuids = new Set<string>();
+
     for (const id in this.config.controllers) {
       const controller = <WledController>this.config.controllers[id];
       this.log.info(
@@ -89,7 +138,7 @@ export class WledWsHomebridgePlatform implements DynamicPlatformPlugin {
         controller.address,
       );
 
-      // generate a unique id for the accessory genrated from address and check
+      // generate a unique id for the accessory generated from address and check
       // if another controller is already registered under the same address
       const uuid = this.api.hap.uuid.generate(controller.address);
       if (this.controllerMap.has(controller.address)) {
@@ -103,102 +152,110 @@ export class WledWsHomebridgePlatform implements DynamicPlatformPlugin {
         );
       } else {
         this.controllerMap.set(controller.address, controller);
+        activeAccessoryUuids.add(uuid);
+
+        const toRegister: PlatformAccessory[] = [];
+        const toUpdate: PlatformAccessory[] = [];
 
         // see if an accessory with the same uuid has already been registered and restored from
         // the cached devices we stored in the `configureAccessory` method above
-        const existingAccessory = this.accessories.find(
+        let mainAccessory = this.accessories.find(
           (accessory) => accessory.UUID === uuid,
         );
 
-        if (existingAccessory) {
-          // the accessory already exists
+        if (mainAccessory) {
           this.log.info(
             'Restoring existing accessory from cache:',
-            existingAccessory.displayName,
+            mainAccessory.displayName,
           );
-
-          if (this.api.hap.Categories?.LIGHTBULB !== undefined) {
-            existingAccessory.category = this.api.hap.Categories.LIGHTBULB;
-            const hapAccessory = (
-              existingAccessory as unknown as {
-                _associatedHAPAccessory?: { category?: number };
-              }
-            )._associatedHAPAccessory;
-            if (hapAccessory) {
-              hapAccessory.category = this.api.hap.Categories.LIGHTBULB;
-            }
-          }
-          if (existingAccessory.displayName !== controller.name) {
-            if (typeof existingAccessory.updateDisplayName === 'function') {
-              existingAccessory.updateDisplayName(controller.name);
-            } else {
-              existingAccessory.displayName = controller.name;
-            }
-          }
-
-          // always update the accessory.context
-          existingAccessory.context.device = controller;
-
-          // create the accessory handler for the restored accessory
-          // this is imported from `platformAccessory.ts`
-          this.accessoryMap.set(
-            uuid,
-            new WledWsPlatformAccessory(
-              this,
-              this.log,
-              existingAccessory,
-              this.config.logging,
-            ),
+          this.applyAccessoryCategoryAndName(
+            mainAccessory,
+            controller.name,
+            this.api.hap.Categories?.LIGHTBULB,
           );
-
-          this.api.updatePlatformAccessories([existingAccessory]);
-
-          // it is possible to remove platform accessories at any time using `api.unregisterPlatformAccessories`, eg.:
-          // remove platform accessories when no longer present
-          // this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [existingAccessory]);
-          // this.log.info('Removing existing accessory from cache:', existingAccessory.displayName);
+          mainAccessory.context.device = controller;
+          delete mainAccessory.context.isSwitchAccessory;
+          toUpdate.push(mainAccessory);
         } else {
-          // the accessory does not yet exist, so we need to create it
           this.log.info('Adding new accessory:', controller.name);
-
-          // create a new accessory
-          const accessory = new this.api.platformAccessory(
+          mainAccessory = new this.api.platformAccessory(
             controller.name,
             uuid,
             this.api.hap.Categories?.LIGHTBULB,
           );
+          mainAccessory.context.device = controller;
+          toRegister.push(mainAccessory);
+        }
 
-          // store a copy of the device object in the `accessory.context`
-          // the `context` property can be used to store any data about the accessory you may need
-          accessory.context.device = controller;
+        // Optional separate companion accessory for effects/presets/realtime switches
+        let switchAccessory: PlatformAccessory | undefined;
+        if (controller.separateSwitchAccessory && this.hasConfiguredSwitches(controller)) {
+          const switchUuid = this.api.hap.uuid.generate(`${controller.address}:switches`);
+          const switchName = this.getSwitchAccessoryName(controller);
+          activeAccessoryUuids.add(switchUuid);
 
-          // create the accessory handler for the newly create accessory
-          // this is imported from `platformAccessory.ts`
-          this.accessoryMap.set(
-            uuid,
-            new WledWsPlatformAccessory(
-              this,
-              this.log,
-              accessory,
-              this.config.logging,
-            ),
+          const existingSwitchAccessory = this.accessories.find(
+            (accessory) => accessory.UUID === switchUuid,
           );
 
-          // link the accessory to your platform
-          this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [
-            accessory,
-          ]);
+          if (existingSwitchAccessory) {
+            this.log.info(
+              'Restoring existing switch accessory from cache:',
+              existingSwitchAccessory.displayName,
+            );
+            this.applyAccessoryCategoryAndName(
+              existingSwitchAccessory,
+              switchName,
+              this.api.hap.Categories?.SWITCH,
+            );
+            existingSwitchAccessory.context.device = controller;
+            existingSwitchAccessory.context.isSwitchAccessory = true;
+            switchAccessory = existingSwitchAccessory;
+            toUpdate.push(switchAccessory);
+          } else {
+            this.log.info('Adding new switch accessory:', switchName);
+            switchAccessory = new this.api.platformAccessory(
+              switchName,
+              switchUuid,
+              this.api.hap.Categories?.SWITCH,
+            );
+            switchAccessory.context.device = controller;
+            switchAccessory.context.isSwitchAccessory = true;
+            toRegister.push(switchAccessory);
+          }
+        }
+
+        this.accessoryMap.set(
+          uuid,
+          new WledWsPlatformAccessory(
+            this,
+            this.log,
+            mainAccessory,
+            this.config.logging,
+            switchAccessory,
+          ),
+        );
+
+        if (toUpdate.length > 0) {
+          this.api.updatePlatformAccessories(toUpdate);
+        }
+        if (toRegister.length > 0) {
+          this.api.registerPlatformAccessories(
+            PLUGIN_NAME,
+            PLATFORM_NAME,
+            toRegister,
+          );
         }
       }
     }
 
-    // find cached but not configured accessories and unregister them
+    // find cached but not configured accessories (including disabled switch accessories) and unregister them
     const accessoriesToBeRemoved: PlatformAccessory[] = [];
     for (const cachedAccessory of this.accessories) {
-      if (!this.controllerMap.has(cachedAccessory.context.device.address)) {
+      if (!activeAccessoryUuids.has(cachedAccessory.UUID)) {
         this.log.info(
           'Removing accessory %s',
-          cachedAccessory.context.device.name,
+          cachedAccessory.displayName || cachedAccessory.context?.device?.name,
         );
         accessoriesToBeRemoved.push(cachedAccessory);
       }

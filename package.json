@@ -2,7 +2,7 @@
   "private": true,
   "displayName": "Homebridge Wled Ws",
   "name": "homebridge-wled-ws",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "WLED strips plugin for Homebridge (fork with multi-segment, native effects, and Apple Home fixes)",
   "license": "Apache-2.0",
   "author": "smhex <smhex@mailbox.org>",

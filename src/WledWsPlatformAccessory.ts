@@ -73,6 +73,7 @@ export class WledWsPlatformAccessory {
     private readonly log: Logger,
     private readonly accessory: PlatformAccessory,
     private readonly loggingEnabled: boolean,
+    private readonly switchAccessory?: PlatformAccessory,
   ) {
     this.log = log;
 
@@ -110,55 +111,23 @@ export class WledWsPlatformAccessory {
       .onGet(this.getOn.bind(this));
 
     // Set initial accessory information without overwriting valid cached hardware metadata
-    const infoService = this.accessory.getService(
-      this.platform.Service.AccessoryInformation,
-    );
-    if (infoService) {
-      this.ensureAccessoryInfoDefault(
-        infoService,
-        this.platform.Characteristic.Manufacturer,
-        PLUGIN_AUTHOR,
-        (value) =>
-          typeof value === 'string' &&
-          value.length > 0 &&
-          value !== 'Default-Manufacturer',
-      );
-      this.ensureAccessoryInfoDefault(
-        infoService,
-        this.platform.Characteristic.Model,
-        PLUGIN_NAME,
-        (value) =>
-          typeof value === 'string' &&
-          value.length > 0 &&
-          value !== 'Default-Model',
-      );
-      this.ensureAccessoryInfoDefault(
-        infoService,
-        this.platform.Characteristic.FirmwareRevision,
-        '0.0.0',
-        (value) => typeof value === 'string' && /^\d+\.\d+(?:\.\d+)?/.test(value),
-      );
-      this.ensureAccessoryInfoDefault(
-        infoService,
-        this.platform.Characteristic.SerialNumber,
-        'not set',
-        (value) =>
-          typeof value === 'string' &&
-          value.length > 0 &&
-          value !== 'Default-SerialNumber' &&
-          value !== 'not set',
-      );
+    this.initAccessoryInfoDefaults(this.accessory);
+    if (this.switchAccessory) {
+      this.initAccessoryInfoDefaults(this.switchAccessory);
+      this.migrateSwitchesOffLightbulbAccessory();
     }
+
+    const switchHost = this.switchHostAccessory;
 
     // check if real time mode button should be shown
     if (controller.showRealTimeModeButton) {
       // get switch service if it exists, otherwise create a new switch service
       this.realTimeService =
-        this.accessory.getServiceById(
+        switchHost.getServiceById(
           this.platform.Service.Switch,
           'WLED-LIVE',
         ) ||
-        this.accessory.addService(
+        switchHost.addService(
           this.platform.Service.Switch,
           'Ambilight',
           'WLED-LIVE',
@@ -177,11 +146,13 @@ export class WledWsPlatformAccessory {
         .onSet(this.liveSetOn.bind(this))
         .onGet(this.liveGetOn.bind(this));
 
-      // link service to main service
-      this.service.addLinkedService(this.realTimeService);
+      // link service to main service only when hosted on the same accessory
+      if (!this.switchAccessory) {
+        this.service.addLinkedService(this.realTimeService);
+      }
     } else {
       // remove the switch restored from the cache if the button has been turned off
-      const cachedRealTimeService = this.accessory.getServiceById(
+      const cachedRealTimeService = switchHost.getServiceById(
         this.platform.Service.Switch,
         'WLED-LIVE',
       );
@@ -190,8 +161,10 @@ export class WledWsPlatformAccessory {
           'Remove cached real time mode switch for controller %s',
           controller.name,
         );
-        this.service.removeLinkedService(cachedRealTimeService);
-        this.accessory.removeService(cachedRealTimeService);
+        if (!this.switchAccessory) {
+          this.service.removeLinkedService(cachedRealTimeService);
+        }
+        switchHost.removeService(cachedRealTimeService);
       }
     }
 
@@ -205,7 +178,7 @@ export class WledWsPlatformAccessory {
 
     // Cached preset/effect switches get their handlers once the controller sends its lists.
     // Until then reject changes, otherwise HomeKit would accept them without anything happening.
-    for (const switchService of this.accessory.services) {
+    for (const switchService of switchHost.services) {
       if (switchService.subtype?.startsWith('WLED-PRESET-')) {
         switchService
           .getCharacteristic(this.platform.Characteristic.On)
@@ -223,6 +196,91 @@ export class WledWsPlatformAccessory {
 
     // Connect the controller with Reconnect-Flag set to false
     this.connect(false);
+  }
+
+  private get switchHostAccessory(): PlatformAccessory {
+    return this.switchAccessory ?? this.accessory;
+  }
+
+  private initAccessoryInfoDefaults(targetAccessory: PlatformAccessory) {
+    const infoService = targetAccessory.getService(
+      this.platform.Service.AccessoryInformation,
+    );
+    if (!infoService) {
+      return;
+    }
+    this.ensureAccessoryInfoDefault(
+      infoService,
+      this.platform.Characteristic.Manufacturer,
+      PLUGIN_AUTHOR,
+      (value) =>
+        typeof value === 'string' &&
+        value.length > 0 &&
+        value !== 'Default-Manufacturer',
+    );
+    this.ensureAccessoryInfoDefault(
+      infoService,
+      this.platform.Characteristic.Model,
+      PLUGIN_NAME,
+      (value) =>
+        typeof value === 'string' &&
+        value.length > 0 &&
+        value !== 'Default-Model',
+    );
+    this.ensureAccessoryInfoDefault(
+      infoService,
+      this.platform.Characteristic.FirmwareRevision,
+      '0.0.0',
+      (value) => typeof value === 'string' && /^\d+\.\d+(?:\.\d+)?/.test(value),
+    );
+    this.ensureAccessoryInfoDefault(
+      infoService,
+      this.platform.Characteristic.SerialNumber,
+      'not set',
+      (value) =>
+        typeof value === 'string' &&
+        value.length > 0 &&
+        value !== 'Default-SerialNumber' &&
+        value !== 'not set',
+    );
+  }
+
+  /**
+   * When switches are hosted on a separate companion accessory, strip any migrated switch
+   * services and ServiceLabel metadata from the main Lightbulb accessory so Apple Home
+   * treats it as a pure single-tile Lightbulb with 1-tap On/Off.
+   */
+  private migrateSwitchesOffLightbulbAccessory() {
+    for (const svc of [...this.accessory.services]) {
+      if (
+        svc.subtype === 'WLED-LIVE' ||
+        svc.subtype?.startsWith('WLED-EFFECT-') ||
+        svc.subtype?.startsWith('WLED-PRESET-')
+      ) {
+        this.service.removeLinkedService(svc);
+        this.accessory.removeService(svc);
+      }
+    }
+
+    const ServiceLabel = this.platform.Service.ServiceLabel;
+    if (ServiceLabel) {
+      const labelService = this.accessory.getService(ServiceLabel);
+      if (labelService) {
+        this.accessory.removeService(labelService);
+      }
+    }
+
+    const ServiceLabelIndex = this.platform.Characteristic.ServiceLabelIndex;
+    if (
+      ServiceLabelIndex &&
+      typeof this.service.testCharacteristic === 'function' &&
+      this.service.testCharacteristic(ServiceLabelIndex) &&
+      typeof this.service.removeCharacteristic === 'function'
+    ) {
+      this.service.removeCharacteristic(
+        this.service.getCharacteristic(ServiceLabelIndex),
+      );
+    }
   }
 
   /**
@@ -377,7 +435,8 @@ export class WledWsPlatformAccessory {
   }
 
   /**
-   * Ensures ServiceLabel and unique ServiceLabelIndex values on Lightbulb and all switches.
+   * Ensures ServiceLabel and unique ServiceLabelIndex values on the accessory hosting switches
+   * (either the combined Lightbulb accessory or the separate companion switch accessory).
    */
   private updateServiceLabels(): boolean {
     const ServiceLabel = this.platform.Service.ServiceLabel;
@@ -387,10 +446,11 @@ export class WledWsPlatformAccessory {
       return false;
     }
 
+    const labelHost = this.switchHostAccessory;
     let changed = false;
-    let labelService = this.accessory.getService(ServiceLabel);
+    let labelService = labelHost.getService(ServiceLabel);
     if (!labelService) {
-      labelService = this.accessory.addService(ServiceLabel);
+      labelService = labelHost.addService(ServiceLabel);
       changed = true;
     }
 
@@ -415,7 +475,9 @@ export class WledWsPlatformAccessory {
       }
     };
 
-    addUnique(this.service);
+    if (!this.switchAccessory) {
+      addUnique(this.service);
+    }
     addUnique(this.realTimeService);
     for (const effect of this.effectList) {
       addUnique(effect.hapService);
@@ -423,17 +485,17 @@ export class WledWsPlatformAccessory {
     for (const preset of this.presetList) {
       addUnique(preset.hapService);
     }
-    for (const svc of this.accessory.services) {
+    for (const svc of labelHost.services) {
       if (svc.subtype === 'WLED-LIVE') {
         addUnique(svc);
       }
     }
-    for (const svc of this.accessory.services) {
+    for (const svc of labelHost.services) {
       if (svc.subtype?.startsWith('WLED-EFFECT-')) {
         addUnique(svc);
       }
     }
-    for (const svc of this.accessory.services) {
+    for (const svc of labelHost.services) {
       if (svc.subtype?.startsWith('WLED-PRESET-')) {
         addUnique(svc);
       }
@@ -453,7 +515,10 @@ export class WledWsPlatformAccessory {
    */
   private persistAccessoryUpdate() {
     if (typeof this.platform.api?.updatePlatformAccessories === 'function') {
-      this.platform.api.updatePlatformAccessories([this.accessory]);
+      const accessories = this.switchAccessory
+        ? [this.accessory, this.switchAccessory]
+        : [this.accessory];
+      this.platform.api.updatePlatformAccessories(accessories);
     }
   }
 
@@ -1385,13 +1450,16 @@ export class WledWsPlatformAccessory {
 
   private removeUnusedPresetServices(keptIds: Set<string>): boolean {
     const controller = <WledController>this.accessory.context.device;
+    const switchHost = this.switchHostAccessory;
     let removed = false;
-    for (const service of [...this.accessory.services]) {
+    for (const service of [...switchHost.services]) {
       const prefix = 'WLED-PRESET-';
       if (service.subtype?.startsWith(prefix) && !keptIds.has(service.subtype.slice(prefix.length))) {
         this.platform.log.debug('Remove cached preset switch %s for controller %s', service.subtype, controller.name);
-        this.service.removeLinkedService(service);
-        this.accessory.removeService(service);
+        if (!this.switchAccessory) {
+          this.service.removeLinkedService(service);
+        }
+        switchHost.removeService(service);
         removed = true;
       }
     }
@@ -1400,13 +1468,16 @@ export class WledWsPlatformAccessory {
 
   private removeUnusedEffectServices(keptIds: Set<string>): boolean {
     const controller = <WledController>this.accessory.context.device;
+    const switchHost = this.switchHostAccessory;
     let removed = false;
-    for (const service of [...this.accessory.services]) {
+    for (const service of [...switchHost.services]) {
       const prefix = 'WLED-EFFECT-';
       if (service.subtype?.startsWith(prefix) && !keptIds.has(service.subtype.slice(prefix.length))) {
         this.platform.log.debug('Remove cached effect switch %s for controller %s', service.subtype, controller.name);
-        this.service.removeLinkedService(service);
-        this.accessory.removeService(service);
+        if (!this.switchAccessory) {
+          this.service.removeLinkedService(service);
+        }
+        switchHost.removeService(service);
         removed = true;
       }
     }
@@ -1491,19 +1562,22 @@ export class WledWsPlatformAccessory {
         );
       }
 
+      const switchHost = this.switchHostAccessory;
       for (const preset of existingPresets) {
         // add a switch for each preset in Homekit
-        let presetSwitchService = this.accessory.getServiceById(
+        let presetSwitchService = switchHost.getServiceById(
           this.platform.Service.Switch,
           'WLED-PRESET-' + preset.id,
         );
         if (presetSwitchService === undefined) {
-          presetSwitchService = this.accessory.addService(
+          presetSwitchService = switchHost.addService(
             this.platform.Service.Switch,
             preset.name,
             'WLED-PRESET-' + preset.id,
           );
-          this.service.addLinkedService(presetSwitchService);
+          if (!this.switchAccessory) {
+            this.service.addLinkedService(presetSwitchService);
+          }
           servicesChanged = true;
         }
         presetSwitchService.setCharacteristic(
@@ -1600,17 +1674,20 @@ export class WledWsPlatformAccessory {
 
         const effectName = controllerEffects[effectId];
         const subtype = 'WLED-EFFECT-' + effectId;
-        let effectSwitchService = this.accessory.getServiceById(
+        const switchHost = this.switchHostAccessory;
+        let effectSwitchService = switchHost.getServiceById(
           this.platform.Service.Switch,
           subtype,
         );
         if (effectSwitchService === undefined) {
-          effectSwitchService = this.accessory.addService(
+          effectSwitchService = switchHost.addService(
             this.platform.Service.Switch,
             effectName,
             subtype,
           );
-          this.service.addLinkedService(effectSwitchService);
+          if (!this.switchAccessory) {
+            this.service.addLinkedService(effectSwitchService);
+          }
           servicesChanged = true;
         }
         effectSwitchService.setCharacteristic(
@@ -1949,6 +2026,31 @@ export class WledWsPlatformAccessory {
         this.platform.Characteristic.SerialNumber,
         this.wledClient.info.mac,
       );
+
+    if (this.switchAccessory) {
+      const switchInfo = this.switchAccessory.getService(
+        this.platform.Service.AccessoryInformation,
+      );
+      if (switchInfo) {
+        switchInfo
+          .setCharacteristic(
+            this.platform.Characteristic.Manufacturer,
+            this.wledClient.info.brand,
+          )
+          .setCharacteristic(
+            this.platform.Characteristic.Model,
+            this.wledClient.info.product,
+          )
+          .setCharacteristic(
+            this.platform.Characteristic.FirmwareRevision,
+            this.wledClient.info.version,
+          )
+          .setCharacteristic(
+            this.platform.Characteristic.SerialNumber,
+            `${this.wledClient.info.mac}-switches`,
+          );
+      }
+    }
       
     if (!this.wledClient.info.leds.hasOwnProperty('lightCapabilities')) {
       this.wledClient.info.leds.segmentLightCapabilities = [1];

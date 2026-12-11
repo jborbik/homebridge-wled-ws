@@ -47,6 +47,7 @@ Using Homebridge's integrated JSON Editor requires the following configuration e
             "turnOffWledWithEffect": false,
             "presets": "DoorClosed,DoorOpen",
             "turnOffWledWithPreset": false,
+            "separateSwitchAccessory": true,
             "showRealTimeModeButton": false,
             "resetRealTimeModeAfterStream": true
         }
@@ -64,6 +65,7 @@ Using Homebridge's integrated JSON Editor requires the following configuration e
 | turnOffWledWithEffect | True or False | If enabled (=True), turning off an effect switch powers off WLED. If disabled (=False, default), it reverts all active segments to Solid (`fx: 0`) |
 | presets    | list of presets     | Enter a comma separated list of presets. A switch will be created in Homekit for each preset                                                                                           |
 | turnOffWledWithPreset | True or False | If enabled (=True), turning off a preset switch powers off WLED. If disabled (=False, default), it reverts all active segments to Solid (`fx: 0`) |
+| separateSwitchAccessory | True or False | If enabled (=True), effects, presets, and realtime switches are exposed on a separate companion accessory (e.g. `<Name> Effects`) so the Lightbulb stays a standalone 1-tap On/Off tile in Apple Home |
 | logging    | True or False               | If enabled (=True) WLED's JSON data will be logged. Leave it disabled if everything works as expected. If you want to file an issue on Github turn it on for later analysis            |
 | showRealTimeModeButton | True or False | If enabled (=True) a switch will be created in Homekit to enable/disable real-time mode. This is useful if you sometimes want to disable the real time mode.                           |
 | resetRealTimeModeAfterStream | True or False | If disabled (=True) the showRealTimeModeButton Switch controls the state of the realtime mode. If enabled realtime mode always turns back on, after finising a real time mode session. |
